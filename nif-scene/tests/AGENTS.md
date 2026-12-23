@@ -38,5 +38,13 @@ data folder (`meshes/`, `geometries/`, `materials/`, `textures/`) from
 NIF_STARFIELD_DATA_ROOT=/path/to/starfield-data cargo test -p nif-scene -- --ignored --nocapture
 ```
 
+The Fallout 3 check reads every material, texturing, controller and collision block
+the parser supports, and fails unless each is used to its last byte. It needs the
+extracted data folder in `NIF_FALLOUT3_DATA_ROOT`:
+
+```shell
+NIF_FALLOUT3_DATA_ROOT=/path/to/fallout3-data cargo test -p nif-scene --release --lib every_fallout3_block -- --ignored --nocapture
+```
+
 Never hard-code a personal or install path in tests; use relative paths joined
 onto an environment-provided root.

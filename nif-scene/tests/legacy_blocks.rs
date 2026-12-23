@@ -1,0 +1,318 @@
+//! Generated Fallout 3-style NIF with material, texturing, animation and
+//! collision blocks; no proprietary fixture is needed.
+use nif_scene::nif::{nif_structure, parse_nif};
+use serde_json::{json, Value};
+
+const NONE: i32 = -1;
+
+/// Little-endian block writer.
+#[derive(Default, Clone)]
+struct Out(Vec<u8>);
+
+impl Out {
+    fn u8(mut self, values: &[u8]) -> Self {
+        self.0.extend(values);
+        self
+    }
+    fn u16(mut self, value: u16) -> Self {
+        self.0.extend(value.to_le_bytes());
+        self
+    }
+    fn i32(mut self, values: &[i32]) -> Self {
+        for value in values {
+            self.0.extend(value.to_le_bytes());
+        }
+        self
+    }
+    fn f32(mut self, values: &[f32]) -> Self {
+        for value in values {
+            self.0.extend(value.to_le_bytes());
+        }
+        self
+    }
+    fn string(self, value: &str) -> Self {
+        self.i32(&[value.len() as i32]).u8(value.as_bytes())
+    }
+    /// Name, no extra data, controller.
+    fn net(self, name: i32, controller: i32) -> Self {
+        self.i32(&[name, 0, controller])
+    }
+    /// NiTimeController and interpolator ref.
+    fn controller(self, target: i32, interpolator: i32) -> Self {
+        self.i32(&[NONE])
+            .u16(0x8)
+            .f32(&[1.0, 0.0, 0.0, 2.5])
+            .i32(&[target, interpolator])
+    }
+}
+
+fn out() -> Out {
+    Out::default()
+}
+
+fn blocks() -> Vec<(&'static str, Out)> {
+    vec![
+        (
+            "NiTriStrips",
+            out()
+                .net(0, 5)
+                .i32(&[14])
+                .f32(&[0.0, 0.0, 0.0])
+                .f32(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+                .f32(&[1.0])
+                .i32(&[2, 2, 3]) // material and texturing properties
+                .i32(&[8, 1, NONE]) // collision, data, skin
+                .i32(&[0, NONE])
+                .u8(&[0]),
+        ),
+        (
+            "NiTriStripsData",
+            out()
+                .i32(&[0])
+                .u16(3)
+                .u8(&[0, 0, 1])
+                .f32(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+                .u16(0)
+                .u8(&[0])
+                .u8(&[0; 16])
+                .u8(&[0])
+                .u16(0)
+                .i32(&[NONE])
+                .u16(1)
+                .u16(1)
+                .u16(3)
+                .u8(&[1])
+                .u16(0)
+                .u16(1)
+                .u16(2),
+        ),
+        (
+            "NiMaterialProperty",
+            out()
+                .net(1, NONE)
+                .f32(&[0.5, 0.25, 0.125]) // specular
+                .f32(&[1.0, 0.0, 0.5]) // emissive
+                .f32(&[60.0, 0.75, 2.0]), // glossiness, alpha, emissive multiplier
+        ),
+        (
+            "NiTexturingProperty",
+            out()
+                .net(NONE, 9)
+                .u16(0)
+                .i32(&[7])
+                .u8(&[1]) // base, with a transform
+                .i32(&[4])
+                .u16(0)
+                .u8(&[1])
+                .f32(&[0.5, 0.0, 1.0, 2.0, 0.0])
+                .i32(&[1])
+                .f32(&[0.5, 0.5])
+                .u8(&[0, 0, 0, 0]) // dark, detail, gloss, glow
+                .u8(&[1]) // bump
+                .i32(&[NONE])
+                .u16(0)
+                .u8(&[0])
+                .f32(&[1.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+                .u8(&[0]) // normal
+                .i32(&[0]),
+        ),
+        (
+            "NiSourceTexture",
+            out()
+                .net(NONE, NONE)
+                .u8(&[1])
+                .i32(&[2, NONE])
+                .i32(&[5, 1, 3])
+                .u8(&[1, 1, 0]),
+        ),
+        ("NiVisController", out().controller(0, 6)),
+        ("NiBoolInterpolator", out().u8(&[1]).i32(&[7])),
+        (
+            "NiBoolData",
+            out().i32(&[2, 5]).f32(&[0.0]).u8(&[1]).f32(&[1.5]).u8(&[0]),
+        ),
+        ("bhkCollisionObject", out().i32(&[0]).u16(1).i32(&[12])),
+        (
+            "NiTextureTransformController",
+            out().controller(3, 10).u8(&[0]).i32(&[0, 1]),
+        ),
+        ("NiFloatInterpolator", out().f32(&[0.5]).i32(&[11])),
+        (
+            "NiFloatData",
+            out()
+                .i32(&[2, 2])
+                .f32(&[0.0, 1.0, 2.0, 3.0])
+                .f32(&[4.0, 5.0, 6.0, 7.0]),
+        ),
+        (
+            "bhkRigidBody",
+            out()
+                .i32(&[13])
+                .u8(&[4, 0])
+                .u16(9)
+                .u8(&[0; 20])
+                .u8(&[1, 0, 0, 0])
+                .u8(&[0; 12])
+                .u8(&[1, 0, 0, 0, 0, 0, 0, 0])
+                .f32(&[1.0, 2.0, 3.0, 0.0]) // translation
+                .f32(&[0.0, 0.0, 0.0, 1.0]) // rotation
+                .f32(&[0.0; 8]) // velocities
+                .f32(&[0.0; 12]) // inertia
+                .f32(&[0.0; 4]) // centre
+                .f32(&[12.5, 0.1, 0.05, 0.3, 0.4, 104.0, 31.0, 0.15])
+                .u8(&[7, 1, 1, 1])
+                .u8(&[0; 12])
+                .i32(&[0]) // constraints
+                .i32(&[1]),
+        ),
+        (
+            "bhkConvexVerticesShape",
+            out()
+                .i32(&[5])
+                .f32(&[0.05])
+                .u8(&[0; 24])
+                .i32(&[1])
+                .f32(&[1.0, 2.0, 3.0, 0.0])
+                .i32(&[1])
+                .f32(&[0.0, 0.0, 1.0, -3.0]),
+        ),
+    ]
+}
+
+fn nif(blocks: &[(&str, Out)]) -> Vec<u8> {
+    let strings = ["mesh", "metal", "Textures\\Effects\\Glow.dds"];
+    let mut file = out()
+        .u8(b"Gamebryo File Format, Version 20.2.0.7\n")
+        .i32(&[0x14020007])
+        .u8(&[1])
+        .i32(&[11, blocks.len() as i32, 34])
+        .u8(&[1, 0, 1, 0, 1, 0])
+        .u16(blocks.len() as u16);
+    for (name, _) in blocks {
+        file = file.string(name);
+    }
+    for index in 0..blocks.len() {
+        file = file.u16(index as u16);
+    }
+    for (_, block) in blocks {
+        file = file.i32(&[block.0.len() as i32]);
+    }
+    file = file.i32(&[strings.len() as i32, 25]);
+    for string in strings {
+        file = file.string(string);
+    }
+    file = file.i32(&[0]);
+    for (_, block) in blocks {
+        file = file.u8(&block.0);
+    }
+    file.i32(&[1, 0]).0
+}
+
+fn fields(structure: &Value, index: usize) -> &Value {
+    &structure["blocks"][index]["fields"]
+}
+
+#[test]
+fn every_block_is_decoded_and_reachable_from_the_root() {
+    let structure = nif_structure(&nif(&blocks())).unwrap();
+    let count = structure["numBlocks"].as_u64().unwrap() as usize;
+    let mut seen = vec![false; count];
+    let mut stack = vec![0];
+    while let Some(index) = stack.pop() {
+        if !std::mem::replace(&mut seen[index], true) {
+            let children = structure["blocks"][index]["children"].as_array().unwrap();
+            stack.extend(children.iter().map(|c| c.as_u64().unwrap() as usize));
+        }
+    }
+    for (index, seen) in seen.iter().enumerate() {
+        let block = &structure["blocks"][index];
+        assert!(seen, "{} is unreferenced", block["type"]);
+        assert!(
+            block["fields"]["skipped"].is_null(),
+            "{} skipped",
+            block["type"]
+        );
+    }
+}
+
+#[test]
+fn fields_have_the_written_values() {
+    let s = nif_structure(&nif(&blocks())).unwrap();
+    assert_eq!(s["blocks"][2]["name"], "metal");
+    assert_eq!(fields(&s, 2)["specularColor"], json!([0.5, 0.25, 0.125]));
+    assert_eq!(fields(&s, 2)["emissiveColor"], json!([1.0, 0.0, 0.5]));
+    assert_eq!(fields(&s, 2)["glossiness"], 60.0);
+    assert_eq!(fields(&s, 2)["alpha"], 0.75);
+    assert_eq!(fields(&s, 2)["emissiveMult"], 2.0);
+
+    let textures = &fields(&s, 3)["textures"];
+    assert_eq!(textures.as_array().unwrap().len(), 2);
+    assert_eq!(textures[0]["slot"], "base");
+    assert_eq!(textures[0]["transform"]["scale"], json!([1.0, 2.0]));
+    assert_eq!(textures[1]["slot"], "bump");
+
+    assert_eq!(fields(&s, 5)["stopTime"], 2.5);
+    assert_eq!(fields(&s, 6)["value"], true);
+    assert_eq!(fields(&s, 7)["interpolation"], "constant");
+    assert_eq!(
+        fields(&s, 7)["keys"][1],
+        json!({ "time": 1.5, "value": 0.0 })
+    );
+    assert_eq!(fields(&s, 9)["textureSlot"], "base");
+    assert_eq!(fields(&s, 9)["operation"], "translateV");
+    assert_eq!(
+        fields(&s, 11)["keys"][1],
+        json!({ "time": 4.0, "value": 5.0, "forward": 6.0, "backward": 7.0 })
+    );
+
+    assert_eq!(fields(&s, 12)["layer"], 4);
+    assert_eq!(fields(&s, 12)["group"], 9);
+    assert_eq!(fields(&s, 12)["translation"], json!([1.0, 2.0, 3.0, 0.0]));
+    assert_eq!(fields(&s, 12)["mass"], 12.5);
+    assert_eq!(fields(&s, 12)["motionSystem"], "fixed");
+    assert_eq!(fields(&s, 12)["bodyFlags"], 1);
+    assert_eq!(fields(&s, 13)["vertices"], json!([[1.0, 2.0, 3.0, 0.0]]));
+    assert_eq!(fields(&s, 13)["planes"], json!([[0.0, 0.0, 1.0, -3.0]]));
+}
+
+#[test]
+fn the_base_texture_is_used_without_a_texture_set() {
+    let scene = parse_nif(&nif(&blocks())).unwrap();
+    assert_eq!(
+        scene.meshes[0].material.diffuse.as_deref(),
+        Some("textures/effects/glow.dds")
+    );
+}
+
+#[test]
+fn truncated_blocks_are_skipped_and_the_rest_still_load() {
+    for index in 2..blocks().len() {
+        let mut blocks = blocks();
+        blocks[index].1 .0.pop();
+        let bytes = nif(&blocks);
+        let structure = nif_structure(&bytes).unwrap();
+        for i in 0..blocks.len() {
+            let skipped = fields(&structure, i)["skipped"] == true;
+            assert_eq!(skipped, i == index, "{} cut short", blocks[index].0);
+        }
+        assert_eq!(parse_nif(&bytes).unwrap().meshes.len(), 1);
+    }
+}
+
+#[test]
+fn bad_counts_and_refs_do_not_panic() {
+    let mut huge = blocks();
+    huge[11].1 = out().i32(&[NONE, 1]).f32(&[0.0, 0.0]);
+    assert_eq!(
+        fields(&nif_structure(&nif(&huge)).unwrap(), 11)["skipped"],
+        true
+    );
+
+    for texture in [NONE, 0, 99] {
+        let mut wrong = blocks();
+        let base = 12 + 2 + 4 + 1;
+        wrong[3].1 .0[base..base + 4].copy_from_slice(&texture.to_le_bytes());
+        let scene = parse_nif(&nif(&wrong)).unwrap();
+        assert_eq!(scene.meshes[0].material.diffuse, None);
+    }
+}

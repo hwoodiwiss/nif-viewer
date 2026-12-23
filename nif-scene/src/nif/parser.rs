@@ -5,6 +5,7 @@ use std::convert::TryFrom;
 use bitflags::bitflags;
 use log::{debug, info, warn};
 
+use super::blocks;
 use super::mesh::{parse_mesh_reader, MeshData};
 use super::reader::{NifError, Reader, Result};
 use super::{Geometry, MaterialInfo, NifMeshInstance, NifScene};
@@ -25,7 +26,7 @@ pub(super) struct Header {
     pub strings: Vec<String>,
 }
 
-fn parse_header(r: &mut Reader<'_>) -> Result<Header> {
+pub(super) fn parse_header(r: &mut Reader<'_>) -> Result<Header> {
     let magic = r.line()?;
     if !magic.starts_with("Gamebryo File Format") && !magic.starts_with("NetImmerse File Format") {
         return Err(NifError::InvalidMagic(magic));
@@ -203,6 +204,18 @@ pub(super) enum Block {
         name: String,
         value: u32,
     },
+    Material(blocks::MaterialProperty),
+    Texturing(blocks::TexturingProperty),
+    SourceTexture(blocks::SourceTexture),
+    Controller(blocks::Controller),
+    Interpolator {
+        value: blocks::InterpolatorValue,
+        data: i32,
+    },
+    Keys(blocks::KeyGroup),
+    Collision(blocks::CollisionObject),
+    RigidBody(Box<blocks::RigidBody>),
+    ConvexVertices(blocks::ConvexVerticesShape),
     Unknown,
 }
 
@@ -235,7 +248,7 @@ bitflags! {
     }
 }
 
-fn string_idx(header: &Header, idx: u32) -> String {
+pub(super) fn string_idx(header: &Header, idx: u32) -> String {
     if idx == u32::MAX {
         return String::new();
     }
@@ -247,7 +260,7 @@ fn string_idx(header: &Header, idx: u32) -> String {
 }
 
 /// NiObjectNET fields: Name, extra data refs, controller.
-fn parse_object_net(r: &mut Reader<'_>, header: &Header) -> Result<ObjectNet> {
+pub(super) fn parse_object_net(r: &mut Reader<'_>, header: &Header) -> Result<ObjectNet> {
     let name = string_idx(header, r.u32()?);
     let num_extra = r.u32()? as usize;
     let mut extra_data = Vec::with_capacity(num_extra.min(1024));
@@ -881,7 +894,12 @@ pub(super) fn parse_blocks(bytes: &[u8]) -> Result<ParsedNif> {
             "BSShaderTextureSet" => parse_texture_set(&mut r),
             "NiAlphaProperty" => parse_alpha_property(&mut r, &header),
             "NiIntegerExtraData" | "BSXFlags" => parse_int_extra(&mut r, &header),
-            _ => handle_unknown_block(offset, type_name),
+            _ => r.bytes(size).and_then(|data| {
+                match blocks::parse(type_name, data, &header) {
+                    Some(result) => result.map(|(block, _)| block),
+                    None => handle_unknown_block(offset, type_name),
+                }
+            }),
         };
         let block = match parsed {
             Ok(b) => {
@@ -950,7 +968,29 @@ pub(super) fn parse_nif(bytes: &[u8]) -> Result<NifScene> {
     Ok(scene)
 }
 
-fn material_info(blocks: &[Block], shader: i32, alpha: i32) -> MaterialInfo {
+fn get_block(blocks: &[Block], block_ref: i32) -> Option<&Block> {
+    usize::try_from(block_ref).ok().and_then(|i| blocks.get(i))
+}
+
+/// Base texture of a legacy `NiTexturingProperty`, which effect meshes use
+/// instead of a texture set.
+fn legacy_base_texture(blocks: &[Block], properties: &[i32]) -> Option<String> {
+    properties.iter().find_map(|&property| {
+        let Some(Block::Texturing(texturing)) = get_block(blocks, property) else {
+            return None;
+        };
+        match get_block(blocks, texturing.base_texture()?) {
+            Some(Block::SourceTexture(texture))
+                if texture.external && !texture.file_name.is_empty() =>
+            {
+                Some(texture.file_name.to_lowercase().replace('\\', "/"))
+            }
+            _ => None,
+        }
+    })
+}
+
+fn material_info(blocks: &[Block], shader: i32, alpha: i32, properties: &[i32]) -> MaterialInfo {
     let mut info = MaterialInfo::default();
     if let Some(Block::Shader { net, texture_set }) =
         usize::try_from(shader).ok().and_then(|i| blocks.get(i))
@@ -972,6 +1012,9 @@ fn material_info(blocks: &[Block], shader: i32, alpha: i32) -> MaterialInfo {
             info.diffuse = slot(0);
             info.normal = slot(1);
         }
+    }
+    if info.diffuse.is_none() {
+        info.diffuse = legacy_base_texture(blocks, properties);
     }
     if let Some(Block::Alpha {
         flags, threshold, ..
@@ -1018,7 +1061,7 @@ fn traverse(
                 name: av.name().to_string(),
                 transform: world,
                 geometry: Geometry::Embedded(mesh.clone()),
-                material: material_info(blocks, *shader, *alpha),
+                material: material_info(blocks, *shader, *alpha, &av.properties),
             });
         }
         Block::Geometry {
@@ -1046,7 +1089,7 @@ fn traverse(
                 name: av.name().to_string(),
                 transform: world,
                 geometry,
-                material: material_info(blocks, *shader, *alpha),
+                material: material_info(blocks, *shader, *alpha, &av.properties),
             });
         }
         Block::TriStrips {
@@ -1066,7 +1109,7 @@ fn traverse(
                     name: av.name().to_string(),
                     transform: world,
                     geometry,
-                    material: material_info(blocks, *shader, *alpha),
+                    material: material_info(blocks, *shader, *alpha, &av.properties),
                 });
             }
         }
