@@ -20,16 +20,6 @@ module.exports = {
           to: "resources",
           noErrorOnMissing: true,
         },
-        {
-          // Staged from the renderer package: manifest.json + WGSL.
-          from: "../scene-renderer/shaders",
-          to: "shaders",
-        },
-        {
-          // NIF material package (bethesda-pbr) from nif-scene.
-          from: "../nif-scene/shaders",
-          to: "materials/nif",
-        },
       ],
     }),
   ],

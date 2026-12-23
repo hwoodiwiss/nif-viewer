@@ -5,9 +5,10 @@ use std::convert::TryFrom;
 use bitflags::bitflags;
 use log::{debug, info, warn};
 
+use super::blocks;
 use super::mesh::{parse_mesh_reader, MeshData};
 use super::reader::{NifError, Reader, Result};
-use super::{Geometry, MaterialInfo, NifMeshInstance, NifScene};
+use super::{Falloff, Geometry, MaterialInfo, NifMeshInstance, NifScene, Unlit};
 
 const NIF_VERSION: u32 = 0x1402_0007;
 
@@ -25,7 +26,7 @@ pub(super) struct Header {
     pub strings: Vec<String>,
 }
 
-fn parse_header(r: &mut Reader<'_>) -> Result<Header> {
+pub(super) fn parse_header(r: &mut Reader<'_>) -> Result<Header> {
     let magic = r.line()?;
     if !magic.starts_with("Gamebryo File Format") && !magic.starts_with("NetImmerse File Format") {
         return Err(NifError::InvalidMagic(magic));
@@ -146,6 +147,28 @@ pub(super) enum GeoSource {
 }
 
 #[derive(Debug)]
+pub(super) enum TriIndices {
+    /// Vertex indices of each strip.
+    Strips(Vec<Vec<u16>>),
+    Triangles(Vec<[u16; 3]>),
+}
+
+/// A range of a BSSegmentedTriShape's triangles that can be hidden.
+#[derive(Debug)]
+pub(super) struct Segment {
+    pub flags: u8,
+    pub start_index: u32,
+    pub num_triangles: u32,
+}
+
+/// Fields of the Fallout 3-era unlit shaders.
+#[derive(Debug)]
+pub(super) struct EffectShader {
+    pub texture: String,
+    pub falloff: Option<Falloff>,
+}
+
+#[derive(Debug)]
 pub(super) enum Block {
     Node {
         av: AvObject,
@@ -161,23 +184,25 @@ pub(super) enum Block {
         num_vertices: u32,
         mesh: MeshData,
     },
-    TriStrips {
+    /// NiTriShape and NiTriStrips.
+    TriGeometry {
         av: AvObject,
         data: i32,
         skin: i32,
         shader: i32,
         alpha: i32,
+        /// Only for BSSegmentedTriShape.
+        segments: Vec<Segment>,
     },
-    TriStripsData {
+    /// NiTriShapeData and NiTriStripsData.
+    TriGeometryData {
         keep_flags: TriShapeFlags,
         compress_flags: u8,
         vertices: Vec<[f32; 3]>,
         normals: Vec<[f32; 3]>,
         vertex_colors: Vec<[f32; 4]>,
         uv_sets: Vec<Vec<[f32; 2]>>,
-        /// One entry per strip; each entry is the list of point (vertex)
-        /// indices making up that triangle strip.
-        strips: Vec<Vec<u16>>,
+        indices: TriIndices,
     },
     Geometry {
         av: AvObject,
@@ -190,6 +215,11 @@ pub(super) enum Block {
     Shader {
         net: ObjectNet,
         texture_set: i32,
+        /// Shader flags 1 and 2.
+        flags: Option<[u32; 2]>,
+        /// `TexClampMode`: bit 0 repeats V, bit 1 repeats U.
+        clamp_mode: Option<u32>,
+        effect: Option<EffectShader>,
     },
     TextureSet {
         textures: Vec<String>,
@@ -203,13 +233,25 @@ pub(super) enum Block {
         name: String,
         value: u32,
     },
+    Material(blocks::MaterialProperty),
+    Texturing(blocks::TexturingProperty),
+    SourceTexture(blocks::SourceTexture),
+    Controller(blocks::Controller),
+    Interpolator {
+        value: blocks::InterpolatorValue,
+        data: i32,
+    },
+    Keys(blocks::KeyGroup),
+    Collision(blocks::CollisionObject),
+    RigidBody(Box<blocks::RigidBody>),
+    ConvexVertices(blocks::ConvexVerticesShape),
     Unknown,
 }
 
 bitflags! {
     #[derive(Debug, Clone)]
     pub(super) struct AvFlags: u32 {
-        const VISIBLE = 0x1;
+        const HIDDEN = 0x1;
         const SELECTABLE = 0x2;
         const RENDERABLE = 0x4;
         const CAST_SHADOWS = 0x8;
@@ -235,7 +277,7 @@ bitflags! {
     }
 }
 
-fn string_idx(header: &Header, idx: u32) -> String {
+pub(super) fn string_idx(header: &Header, idx: u32) -> String {
     if idx == u32::MAX {
         return String::new();
     }
@@ -247,7 +289,7 @@ fn string_idx(header: &Header, idx: u32) -> String {
 }
 
 /// NiObjectNET fields: Name, extra data refs, controller.
-fn parse_object_net(r: &mut Reader<'_>, header: &Header) -> Result<ObjectNet> {
+pub(super) fn parse_object_net(r: &mut Reader<'_>, header: &Header) -> Result<ObjectNet> {
     let name = string_idx(header, r.u32()?);
     let num_extra = r.u32()? as usize;
     let mut extra_data = Vec::with_capacity(num_extra.min(1024));
@@ -264,7 +306,11 @@ fn parse_object_net(r: &mut Reader<'_>, header: &Header) -> Result<ObjectNet> {
 
 fn parse_av_object(r: &mut Reader<'_>, header: &Header) -> Result<AvObject> {
     let net = parse_object_net(r, header)?;
-    let flags = AvFlags::from_bits_retain(r.u32()?);
+    let flags = AvFlags::from_bits_retain(if header.bs_version > 26 {
+        r.u32()?
+    } else {
+        r.u16()?.into()
+    });
     let translation = [r.f32()?, r.f32()?, r.f32()?];
     let mut rotation = [[0.0f32; 3]; 3];
     for row in rotation.iter_mut() {
@@ -341,8 +387,12 @@ fn parse_material_data(r: &mut Reader<'_>) -> Result<i32> {
     Ok(active_material)
 }
 
-/// NiTriStrips : NiTriBasedGeom : NiGeometry : NiAVObject.
-fn parse_tri_strips(r: &mut Reader<'_>, header: &Header) -> Result<Block> {
+/// NiTriStrips/NiTriShape : NiTriBasedGeom : NiGeometry : NiAVObject.
+pub(super) fn parse_tri_geometry(
+    r: &mut Reader<'_>,
+    header: &Header,
+    segmented: bool,
+) -> Result<Block> {
     let bsver = header.bs_version;
     let av = parse_av_object(r, header)?;
     let data = r.i32()?;
@@ -354,22 +404,37 @@ fn parse_tri_strips(r: &mut Reader<'_>, header: &Header) -> Result<Block> {
         resolve_legacy_shader_alpha(header, &av.properties)
     };
 
-    let tri_strips = Block::TriStrips {
+    let mut segments = Vec::new();
+    if segmented {
+        for _ in 0..r.u32()? {
+            segments.push(Segment {
+                flags: r.u8()?,
+                start_index: r.u32()?,
+                num_triangles: r.u32()?,
+            });
+        }
+    }
+
+    Ok(Block::TriGeometry {
         av,
         data,
         skin,
         shader,
         alpha,
-    };
-    Ok(tri_strips)
+        segments,
+    })
 }
 
-/// NiTriStripsData : NiTriBasedGeomData : NiGeometryData : NiObject.
+/// NiTriStripsData/NiTriShapeData : NiTriBasedGeomData : NiGeometryData : NiObject.
 ///
-/// Note: unlike `NiTriShapeData`/`BSTriShape`, this is *not* an `NiAVObject`
+/// Note: unlike `BSTriShape`, this is *not* an `NiAVObject`
 /// and has no name/transform fields of its own — those live on the owning
 /// `NiTriStrips` node.
-fn parse_tri_strips_data(r: &mut Reader<'_>, header: &Header) -> Result<Block> {
+pub(super) fn parse_tri_geometry_data(
+    r: &mut Reader<'_>,
+    header: &Header,
+    strips: bool,
+) -> Result<Block> {
     let bsver = header.bs_version;
 
     // Group ID (since 10.1.0.114; always present for our supported version).
@@ -436,9 +501,45 @@ fn parse_tri_strips_data(r: &mut Reader<'_>, header: &Header) -> Result<Block> {
     let _additional_data = r.i32()?;
 
     // NiTriBasedGeomData
-    let _num_triangles = r.u16()? as u32;
+    let num_triangles = r.u16()? as usize;
 
-    // NiTriStripsData
+    let indices = if strips {
+        TriIndices::Strips(parse_strips(r)?)
+    } else {
+        TriIndices::Triangles(parse_triangles(r, num_triangles)?)
+    };
+    Ok(Block::TriGeometryData {
+        keep_flags,
+        compress_flags,
+        vertices,
+        normals,
+        vertex_colors,
+        uv_sets,
+        indices,
+    })
+}
+
+/// NiTriShapeData fields.
+fn parse_triangles(r: &mut Reader<'_>, num_triangles: usize) -> Result<Vec<[u16; 3]>> {
+    let _num_triangle_points = r.u32()?;
+    let has_triangles = r.u8()? != 0;
+    let mut triangles = Vec::new();
+    if has_triangles {
+        triangles.reserve(num_triangles);
+        for _ in 0..num_triangles {
+            triangles.push([r.u16()?, r.u16()?, r.u16()?]);
+        }
+    }
+    // Match groups: vertices that share a position.
+    for _ in 0..r.u16()? {
+        let count = r.u16()? as usize;
+        r.skip(count * 2)?;
+    }
+    Ok(triangles)
+}
+
+/// NiTriStripsData fields.
+fn parse_strips(r: &mut Reader<'_>) -> Result<Vec<Vec<u16>>> {
     let num_strips = r.u16()? as usize;
     let mut strip_lengths = Vec::with_capacity(num_strips);
     for _ in 0..num_strips {
@@ -455,32 +556,31 @@ fn parse_tri_strips_data(r: &mut Reader<'_>, header: &Header) -> Result<Block> {
             strips.push(points);
         }
     }
-
-    Ok(Block::TriStripsData {
-        keep_flags,
-        compress_flags,
-        vertices,
-        normals,
-        vertex_colors,
-        uv_sets,
-        strips,
-    })
+    Ok(strips)
 }
 
-fn tri_strips_data_to_geometry(b: &Block) -> Option<Geometry> {
+fn tri_data_to_geometry(b: &Block) -> Option<Geometry> {
     match b {
-        Block::TriStripsData {
+        Block::TriGeometryData {
             vertices,
             normals,
             vertex_colors,
             uv_sets,
-            strips,
+            indices,
             ..
         } => {
-            if strips.iter().flatten().any(|&index| index as usize >= vertices.len()) {
-                warn!("NiTriStripsData contains an out-of-range vertex index; skipping geometry");
+            let out_of_range = |&index: &u16| index as usize >= vertices.len();
+            if match indices {
+                TriIndices::Strips(strips) => strips.iter().flatten().any(out_of_range),
+                TriIndices::Triangles(triangles) => triangles.iter().flatten().any(out_of_range),
+            } {
+                warn!("geometry data contains an out-of-range vertex index; skipping geometry");
                 return None;
             }
+            let strips = match indices {
+                TriIndices::Strips(strips) => strips.as_slice(),
+                TriIndices::Triangles(_) => &[],
+            };
             let mut mesh = MeshData {
                 positions: vertices.clone(),
                 normals: normals.clone(),
@@ -513,6 +613,10 @@ fn tri_strips_data_to_geometry(b: &Block) -> Option<Geometry> {
                         mesh.indices.push(c as u32);
                     }
                 }
+            }
+            if let TriIndices::Triangles(triangles) = indices {
+                mesh.indices
+                    .extend(triangles.iter().flatten().map(|&index| u32::from(index)));
             }
             Some(Geometry::Embedded(mesh))
         }
@@ -706,19 +810,66 @@ fn parse_shader_property(r: &mut Reader<'_>, header: &Header, is_lighting: bool)
     let net = parse_object_net(r, header)?;
 
     let mut texture_set = -1;
+    let mut flags = None;
+    let mut clamp_mode = None;
 
     if is_lighting && bsver == 34 {
-        r.skip(22)?;
+        let legacy = parse_legacy_shader(r)?;
+        flags = Some(legacy.0);
+        clamp_mode = Some(legacy.1);
         texture_set = r.i32()?;
     }
 
     if is_lighting && (bsver == 100 || bsver == 130) {
         // Shader Flags 1/2, UV Offset, UV Scale, then Texture Set ref.
-        r.skip(4 + 4 + 8 + 8)?;
+        flags = Some([r.u32()?, r.u32()?]);
+        r.skip(8 + 8)?;
         texture_set = r.i32()?;
+        // Emissive colour and multiple, and from Fallout 4 the root material.
+        r.skip(12 + 4 + if bsver == 130 { 4 } else { 0 })?;
+        clamp_mode = Some(r.u32()?);
     }
     // Remainder skipped via block-size resync.
-    Ok(Block::Shader { net, texture_set })
+    Ok(Block::Shader {
+        net,
+        texture_set,
+        flags,
+        clamp_mode,
+        effect: None,
+    })
+}
+
+/// NiShadeProperty flags to BSShaderLightingProperty clamp mode, for
+/// `bs_version <= 34`. Returns shader flags 1 and 2, and the clamp mode.
+fn parse_legacy_shader(r: &mut Reader<'_>) -> Result<([u32; 2], u32)> {
+    r.skip(2 + 4)?; // shade flags, shader type
+    let flags = [r.u32()?, r.u32()?];
+    r.skip(4)?; // environment map scale
+    Ok((flags, r.u32()?))
+}
+
+/// BSShaderNoLightingProperty, TileShaderProperty and SkyShaderProperty.
+fn parse_effect_shader(r: &mut Reader<'_>, header: &Header, type_name: &str) -> Result<Block> {
+    let net = parse_object_net(r, header)?;
+    let (flags, clamp_mode) = parse_legacy_shader(r)?;
+    let texture = r.sized_string()?;
+    let falloff = if type_name == "BSShaderNoLightingProperty" && header.bs_version > 26 {
+        Some(Falloff {
+            start: r.f32()?,
+            stop: r.f32()?,
+            start_opacity: r.f32()?,
+            stop_opacity: r.f32()?,
+        })
+    } else {
+        None
+    };
+    Ok(Block::Shader {
+        net,
+        texture_set: -1,
+        flags: Some(flags),
+        clamp_mode: Some(clamp_mode),
+        effect: Some(EffectShader { texture, falloff }),
+    })
 }
 
 fn parse_texture_set(r: &mut Reader<'_>) -> Result<Block> {
@@ -852,7 +1003,8 @@ pub(super) fn parse_blocks(bytes: &[u8]) -> Result<ParsedNif> {
         );
         let parsed: Result<Block> = match type_name {
             "NiNode" | "BSFadeNode" | "BSLeafAnimNode" | "BSOrderedNode" | "BSMultiBoundNode"
-            | "BSTreeNode" => {
+            | "BSTreeNode" | "NiBillboardNode" | "BSValueNode" | "BSMasterParticleSystem"
+            | "BSRangeNode" | "BSBlastNode" | "BSDamageStage" | "BSDebrisNode" => {
                 let av = parse_av_object(&mut r, &header);
                 av.and_then(|av| {
                     parse_checkpoint = r.pos();
@@ -871,17 +1023,25 @@ pub(super) fn parse_blocks(bytes: &[u8]) -> Result<ParsedNif> {
                     Ok(node)
                 })
             }
-            "NiTriStrips" => parse_tri_strips(&mut r, &header),
-            "NiTriStripsData" => parse_tri_strips_data(&mut r, &header),
             "BSTriShape" | "BSSubIndexTriShape" => parse_tri_shape(&mut r, &header),
             "BSGeometry" => parse_bs_geometry(&mut r, &header),
             "BSShaderPPLightingProperty" => parse_shader_property(&mut r, &header, true),
             "BSLightingShaderProperty" => parse_shader_property(&mut r, &header, true),
             "BSEffectShaderProperty" => parse_shader_property(&mut r, &header, false),
+            "BSShaderNoLightingProperty" | "TileShaderProperty" | "SkyShaderProperty"
+                if header.bs_version <= 34 =>
+            {
+                parse_effect_shader(&mut r, &header, type_name)
+            }
             "BSShaderTextureSet" => parse_texture_set(&mut r),
             "NiAlphaProperty" => parse_alpha_property(&mut r, &header),
             "NiIntegerExtraData" | "BSXFlags" => parse_int_extra(&mut r, &header),
-            _ => handle_unknown_block(offset, type_name),
+            _ => r.bytes(size).and_then(|data| {
+                match blocks::parse(type_name, data, &header) {
+                    Some(result) => result.map(|(block, _)| block),
+                    None => handle_unknown_block(offset, type_name),
+                }
+            }),
         };
         let block = match parsed {
             Ok(b) => {
@@ -944,17 +1104,99 @@ pub(super) fn parse_nif(bytes: &[u8]) -> Result<NifScene> {
     let parsed = parse_blocks(bytes)?;
     let mut scene = NifScene { meshes: Vec::new() };
     let mut visited = vec![false; parsed.blocks.len()];
+    let mut hidden = NifScene { meshes: Vec::new() };
     for root in parsed.roots {
-        traverse(&parsed.blocks, root, &IDENTITY, &mut visited, &mut scene);
+        traverse(
+            &parsed.blocks,
+            root,
+            &IDENTITY,
+            false,
+            &mut visited,
+            [&mut scene, &mut hidden],
+        );
     }
-    Ok(scene)
+    // Rather show hidden meshes than nothing.
+    Ok(if scene.meshes.is_empty() {
+        hidden
+    } else {
+        scene
+    })
 }
 
-fn material_info(blocks: &[Block], shader: i32, alpha: i32) -> MaterialInfo {
+fn get_block(blocks: &[Block], block_ref: i32) -> Option<&Block> {
+    usize::try_from(block_ref).ok().and_then(|i| blocks.get(i))
+}
+
+/// Base texture of a legacy `NiTexturingProperty`, which effect meshes use
+/// instead of a texture set.
+fn legacy_base_texture(blocks: &[Block], properties: &[i32]) -> Option<String> {
+    properties.iter().find_map(|&property| {
+        let Some(Block::Texturing(texturing)) = get_block(blocks, property) else {
+            return None;
+        };
+        match get_block(blocks, texturing.base_texture()?) {
+            Some(Block::SourceTexture(texture))
+                if texture.external && !texture.file_name.is_empty() =>
+            {
+                Some(texture.file_name.to_lowercase().replace('\\', "/"))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Shader flags 1, with the same bits from Fallout 3 to Fallout 4, except that
+/// `SHADER_FALLOFF` is only used for Fallout 3-era unlit shaders.
+const SHADER_VERTEX_ALPHA: u32 = 1 << 3;
+const SHADER_FALLOFF: u32 = 1 << 6;
+/// Single-pass and dynamic decals.
+const SHADER_DECAL: u32 = 0b11 << 26;
+/// Shader flags 2.
+const SHADER2_DEPTH_WRITE: u32 = 1;
+
+fn material_info(blocks: &[Block], shader: i32, alpha: i32, properties: &[i32]) -> MaterialInfo {
     let mut info = MaterialInfo::default();
-    if let Some(Block::Shader { net, texture_set }) =
-        usize::try_from(shader).ok().and_then(|i| blocks.get(i))
+    let mut depth_write = None;
+    let material = properties.iter().find_map(|&p| match get_block(blocks, p) {
+        Some(Block::Material(material)) => Some(material),
+        _ => None,
+    });
+    if let Some(material) = material {
+        info.alpha = material.alpha.clamp(0.0, 1.0);
+    }
+    if let Some(Block::Shader {
+        net,
+        texture_set,
+        flags,
+        clamp_mode,
+        effect,
+    }) = get_block(blocks, shader)
     {
+        // Unknown values repeat, as nearly all files do.
+        if let Some(mode @ 0..=3) = clamp_mode {
+            info.wrap = [mode & 2 != 0, mode & 1 != 0];
+        }
+        if let Some([flags1, flags2]) = flags {
+            info.vertex_alpha = flags1 & SHADER_VERTEX_ALPHA != 0;
+            info.decal = flags1 & SHADER_DECAL != 0;
+            depth_write = Some(flags2 & SHADER2_DEPTH_WRITE != 0);
+        }
+        if let Some(effect) = effect {
+            if !effect.texture.is_empty() {
+                info.diffuse = Some(effect.texture.to_lowercase().replace('\\', "/"));
+            }
+            // Painted shadows and dirt have a black emissive colour, with the
+            // wanted colour in their vertices, so black means "no tint".
+            let tint = material
+                .filter(|m| m.emissive != [0.0; 3])
+                .map_or([1.0; 3], |m| m.emissive.map(|c| c * m.emissive_mult));
+            info.unlit = Some(Unlit {
+                tint,
+                falloff: effect
+                    .falloff
+                    .filter(|_| flags.is_some_and(|f| f[0] & SHADER_FALLOFF != 0)),
+            });
+        }
         let norm = net.name.to_lowercase().replace('\\', "/");
         if norm.ends_with(".mat") {
             info.mat_path = Some(norm);
@@ -973,23 +1215,36 @@ fn material_info(blocks: &[Block], shader: i32, alpha: i32) -> MaterialInfo {
             info.normal = slot(1);
         }
     }
+    if info.diffuse.is_none() {
+        info.diffuse = legacy_base_texture(blocks, properties);
+    }
     if let Some(Block::Alpha {
         flags, threshold, ..
     }) = usize::try_from(alpha).ok().and_then(|i| blocks.get(i))
     {
         info.alpha_blend = (flags & 0x1) != 0;
-        info.alpha_test = (flags & 0x200) != 0;
+        info.src_blend = ((flags >> 1) & 0xF) as u8;
+        info.dst_blend = ((flags >> 5) & 0xF) as u8;
+        // Test function 0 always passes. Every tested Fallout 3 mesh uses 4,
+        // "greater", so the others are treated as that.
+        info.alpha_test = (flags & 0x200) != 0 && (flags >> 10) & 0x7 != 0;
         info.alpha_threshold = *threshold;
     }
+    // Without known shader flags, assume cut-outs with soft edges, such as
+    // hair, write depth and plain glass does not.
+    info.depth_write = depth_write.unwrap_or(info.alpha_test);
     info
 }
 
+/// Collect the meshes below `block_ref` into the first scene, or into the
+/// second when they or a parent are hidden, such as later damage stages.
 fn traverse(
     blocks: &[Block],
     block_ref: i32,
     parent: &[[f32; 4]; 4],
+    parent_hidden: bool,
     visited: &mut [bool],
-    scene: &mut NifScene,
+    scenes: [&mut NifScene; 2],
 ) {
     let idx = match usize::try_from(block_ref) {
         Ok(i) if i < blocks.len() => i,
@@ -999,11 +1254,32 @@ fn traverse(
         return;
     }
     visited[idx] = true;
+    let hidden = parent_hidden
+        || match &blocks[idx] {
+            Block::Node { av, .. }
+            | Block::TriShape { av, .. }
+            | Block::TriGeometry { av, .. }
+            | Block::Geometry { av, .. } => av.flags.contains(AvFlags::HIDDEN),
+            _ => false,
+        };
+    let [shown_scene, hidden_scene] = scenes;
+    let scene = if hidden {
+        &mut *hidden_scene
+    } else {
+        &mut *shown_scene
+    };
     match &blocks[idx] {
         Block::Node { av, children } => {
             let world = mat_mul(parent, &local_transform(av));
             for &child in children {
-                traverse(blocks, child, &world, visited, scene);
+                traverse(
+                    blocks,
+                    child,
+                    &world,
+                    hidden,
+                    visited,
+                    [&mut *shown_scene, &mut *hidden_scene],
+                );
             }
         }
         Block::TriShape {
@@ -1018,7 +1294,7 @@ fn traverse(
                 name: av.name().to_string(),
                 transform: world,
                 geometry: Geometry::Embedded(mesh.clone()),
-                material: material_info(blocks, *shader, *alpha),
+                material: material_info(blocks, *shader, *alpha, &av.properties),
             });
         }
         Block::Geometry {
@@ -1046,27 +1322,27 @@ fn traverse(
                 name: av.name().to_string(),
                 transform: world,
                 geometry,
-                material: material_info(blocks, *shader, *alpha),
+                material: material_info(blocks, *shader, *alpha, &av.properties),
             });
         }
-        Block::TriStrips {
+        Block::TriGeometry {
             av,
             data,
-            skin: _,
             shader,
             alpha,
+            ..
         } => {
             let world = mat_mul(parent, &local_transform(av));
-            let tri_strips_geometry = usize::try_from(*data)
+            let tri_geometry = usize::try_from(*data)
                 .ok()
                 .and_then(|index| blocks.get(index))
-                .and_then(tri_strips_data_to_geometry);
-            if let Some(geometry) = tri_strips_geometry {
+                .and_then(tri_data_to_geometry);
+            if let Some(geometry) = tri_geometry {
                 scene.meshes.push(NifMeshInstance {
                     name: av.name().to_string(),
                     transform: world,
                     geometry,
-                    material: material_info(blocks, *shader, *alpha),
+                    material: material_info(blocks, *shader, *alpha, &av.properties),
                 });
             }
         }

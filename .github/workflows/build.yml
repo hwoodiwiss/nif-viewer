@@ -24,6 +24,10 @@ jobs:
         with:
           global-json-file: global.json
 
+      # Needed by Bevy's game controller support.
+      - name: Install libudev
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+
       - name: Install Wasm-Pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 

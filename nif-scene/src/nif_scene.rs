@@ -1,38 +1,132 @@
-//! NIF → [`SceneData`] adapter: resolves NIF material/texture semantics and
-//! produces renderer-neutral scene data plus load diagnostics. Materials use
-//! the [`materials::BETHESDA_PBR`] type, which hosts must register.
+//! NIF → Bevy adapter: resolves NIF material/texture semantics and produces
+//! Bevy meshes, images and [`BethesdaMaterial`]s plus load diagnostics.
 
 use std::collections::HashMap;
 
-use crate::materials;
+use bevy::camera::primitives::Aabb;
+use bevy::prelude::*;
+use bevy::render::render_resource::{BlendFactor, TextureFormat};
+
+use crate::materials::{texture, BethesdaMaterial, Blend};
 use crate::textures::{decode_dds_rgba8, pack_orm, Rgba8Image};
-use scene_types::{
-    AlphaMode, ColorSpace, ImageData, InstanceDesc, MaterialDesc, SceneData, TextureRef,
-};
 
 use crate::nif::{MatTextureSet, MaterialInfo};
-use crate::nif_model::{build_model, lookup_file, material_texture_hints, BuiltModel};
+use crate::nif_model::{build_model, lookup_file, material_texture_hints, BuiltMesh, BuiltModel};
 
-/// A converted NIF ready for upload.
-pub struct NifSceneData {
-    pub scene: SceneData,
-    /// Missing or undecodable textures/materials, with NIF resource paths.
+pub struct NifImage {
+    /// NIF resource path, or "ORM" for packed occlusion/roughness/metalness.
+    pub path: String,
+    pub image: Image,
+}
+
+/// A material whose textures are indices into [`NifModel::images`]. `None`
+/// uses the default texture of [`BethesdaMaterial`].
+#[derive(Debug, Clone, Default)]
+pub struct NifMaterial {
+    pub name: String,
+    pub diffuse: Option<usize>,
+    pub normal: Option<usize>,
+    pub orm: Option<usize>,
+    /// Everything but the textures, which [`NifModel::spawn`] fills in.
+    pub base: BethesdaMaterial,
+}
+
+/// A converted NIF: Bevy assets not yet added to a world. See
+/// [`NifModel::spawn`].
+pub struct NifModel {
+    pub meshes: Vec<BuiltMesh>,
+    pub images: Vec<NifImage>,
+    pub materials: Vec<NifMaterial>,
+    /// World-space bounds of all vertices.
+    pub bounds: Aabb,
+    /// Missing or undecodable textures/materials, with NIF resource paths,
+    /// and unsupported features.
     pub diagnostics: Vec<String>,
 }
 
-/// Parse, resolve external geometry and convert to a scene. Meshes carry
-/// baked world transforms (identity instances). Missing dependencies fall
-/// back to renderer defaults and are reported in `diagnostics`.
+/// Entities and assets created by [`NifModel::spawn`]. Despawning `root`
+/// removes the model and frees its assets.
+pub struct SpawnedNif {
+    pub root: Entity,
+    pub meshes: Vec<AssetId<Mesh>>,
+    pub materials: Vec<AssetId<BethesdaMaterial>>,
+}
+
+impl NifModel {
+    /// Radius of the sphere enclosing [`NifModel::bounds`], at least `1e-3`.
+    pub fn bounding_radius(&self) -> f32 {
+        self.bounds.half_extents.length().max(1e-3)
+    }
+
+    /// Add the assets and spawn one child entity per mesh under a new root.
+    pub fn spawn(
+        self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        images: &mut Assets<Image>,
+        materials: &mut Assets<BethesdaMaterial>,
+    ) -> SpawnedNif {
+        let images: Vec<Handle<Image>> = self
+            .images
+            .into_iter()
+            .map(|image| images.add(image.image))
+            .collect();
+        let materials: Vec<Handle<BethesdaMaterial>> = self
+            .materials
+            .iter()
+            .map(|material| {
+                let base = material.base.clone();
+                let image = |index: Option<usize>, fallback: Handle<Image>| {
+                    index.map_or(fallback, |i| images[i].clone())
+                };
+                materials.add(BethesdaMaterial {
+                    diffuse: image(material.diffuse, base.diffuse),
+                    normal: image(material.normal, base.normal),
+                    orm: image(material.orm, base.orm),
+                    ..base
+                })
+            })
+            .collect();
+        let root = commands
+            .spawn((
+                Name::new("NIF model"),
+                Transform::default(),
+                Visibility::default(),
+            ))
+            .id();
+        let mut mesh_ids = Vec::with_capacity(self.meshes.len());
+        for built in self.meshes {
+            let mesh = meshes.add(built.mesh);
+            mesh_ids.push(mesh.id());
+            commands.spawn((
+                Name::new(built.name),
+                Mesh3d(mesh),
+                MeshMaterial3d(materials[built.material].clone()),
+                ChildOf(root),
+            ));
+        }
+        SpawnedNif {
+            root,
+            meshes: mesh_ids,
+            materials: materials.iter().map(|m| m.id()).collect(),
+        }
+    }
+}
+
+/// Parse, resolve external geometry and convert to Bevy assets. Meshes carry
+/// baked world transforms. Missing dependencies fall back to material
+/// defaults and are reported in `diagnostics`.
 pub fn nif_to_scene(
     nif_bytes: &[u8],
     files: &HashMap<String, Vec<u8>>,
-) -> anyhow::Result<NifSceneData> {
+) -> anyhow::Result<NifModel> {
     let built = parse_and_build(nif_bytes, files)?;
     Ok(scene_from_built(built, files))
 }
 
 /// First half of [`nif_to_scene`]: parse, resolve external geometry from
-/// `files` and convert meshes. Fails when nothing renderable remains.
+/// `files` and convert meshes. Fails when nothing renderable remains or the
+/// geometry is invalid.
 pub fn parse_and_build(
     nif_bytes: &[u8],
     files: &HashMap<String, Vec<u8>>,
@@ -40,11 +134,7 @@ pub fn parse_and_build(
     let mut scene = crate::nif::parse_nif(nif_bytes).map_err(|e| anyhow::anyhow!("{}", e))?;
     crate::nif::resolve_external(&mut scene, &mut |path| lookup_file(files, path).cloned())
         .map_err(|e| anyhow::anyhow!("{}", e))?;
-    let built = build_model(&scene);
-    if built.meshes.is_empty() {
-        anyhow::bail!("NIF contains no renderable meshes");
-    }
-    Ok(built)
+    build_model(&scene)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,17 +145,22 @@ enum Role {
 
 struct Builder<'a> {
     files: &'a HashMap<String, Vec<u8>>,
-    images: Vec<ImageData>,
-    cache: HashMap<(String, Role), Option<usize>>,
+    images: Vec<NifImage>,
+    cache: HashMap<(String, Role, [bool; 2]), Option<usize>>,
     diagnostics: Vec<String>,
 }
 
 impl Builder<'_> {
-    fn texture(&mut self, path: &Option<String>, role: Role) -> Option<TextureRef> {
+    fn texture(
+        &mut self,
+        path: &Option<String>,
+        role: Role,
+        wrap: [bool; 2],
+    ) -> Option<usize> {
         let path = path.as_ref()?;
-        let key = (crate::nif_model::normalize_path(path), role);
+        let key = (crate::nif_model::normalize_path(path), role, wrap);
         if let Some(cached) = self.cache.get(&key) {
-            return cached.map(TextureRef::new);
+            return *cached;
         }
         let image = match lookup_file(self.files, path) {
             None => {
@@ -75,19 +170,11 @@ impl Builder<'_> {
             }
             Some(bytes) => match decode_dds_rgba8(bytes, role == Role::Normal) {
                 Ok(img) => {
-                    let space = if role == Role::Normal {
-                        ColorSpace::Linear
-                    } else {
-                        ColorSpace::Srgb
+                    let format = match role {
+                        Role::Normal => TextureFormat::Rgba8Unorm,
+                        Role::Albedo => TextureFormat::Rgba8UnormSrgb,
                     };
-                    self.images.push(ImageData::rgba8(
-                        path.clone(),
-                        img.width,
-                        img.height,
-                        space,
-                        img.pixels,
-                    ));
-                    Some(self.images.len() - 1)
+                    Some(self.push_image(path.clone(), img, format, wrap))
                 }
                 Err(e) => {
                     self.diagnostics
@@ -97,7 +184,21 @@ impl Builder<'_> {
             },
         };
         self.cache.insert(key, image);
-        image.map(TextureRef::new)
+        image
+    }
+
+    fn push_image(
+        &mut self,
+        path: String,
+        image: Rgba8Image,
+        format: TextureFormat,
+        wrap: [bool; 2],
+    ) -> usize {
+        self.images.push(NifImage {
+            path,
+            image: texture(image, format, wrap),
+        });
+        self.images.len() - 1
     }
 
     fn gray(&mut self, path: &Option<String>) -> Option<Rgba8Image> {
@@ -149,56 +250,103 @@ impl Builder<'_> {
         set
     }
 
-    fn material(&mut self, info: &MaterialInfo) -> MaterialDesc {
+    fn material(&mut self, info: &MaterialInfo) -> NifMaterial {
         let set = self.texture_set(info);
-        let base_color_texture = self.texture(&set.albedo, Role::Albedo);
-        let normal_texture = self.texture(&set.normal, Role::Normal);
+        let diffuse = self.texture(&set.albedo, Role::Albedo, info.wrap);
+        let normal = self.texture(&set.normal, Role::Normal, info.wrap);
         let (ao, rough, metal) = (
             self.gray(&set.ao),
             self.gray(&set.rough),
             self.gray(&set.metal),
         );
-        let orm_texture = if ao.is_some() || rough.is_some() || metal.is_some() {
+        let orm = if ao.is_some() || rough.is_some() || metal.is_some() {
             let orm = pack_orm(ao.as_ref(), rough.as_ref(), metal.as_ref());
-            self.images.push(ImageData::rgba8(
-                "ORM",
-                orm.width,
-                orm.height,
-                ColorSpace::Linear,
-                orm.pixels,
-            ));
-            Some(TextureRef::new(self.images.len() - 1))
+            Some(self.push_image(
+                "ORM".to_string(),
+                orm,
+                TextureFormat::Rgba8Unorm,
+                info.wrap,
+            ))
         } else {
             None
         };
-        let alpha_mode = if info.alpha_blend {
-            AlphaMode::Blend
-        } else if info.alpha_test {
-            AlphaMode::Mask {
-                cutoff: info.alpha_threshold as f32 / 255.0,
-            }
-        } else {
-            AlphaMode::Opaque
-        };
-        MaterialDesc {
-            name: info
-                .mat_path
-                .clone()
-                .or_else(|| info.diffuse.clone())
-                .unwrap_or_else(|| "NIF Material".to_string()),
-            material_type: materials::BETHESDA_PBR.to_string(),
-            textures: vec![base_color_texture, normal_texture, orm_texture],
-            uniforms: materials::uniforms([1.0; 4], false),
-            alpha_mode,
-            // NIF two-sidedness flags are not yet interpreted; draw both faces.
-            double_sided: true,
+        let name = info
+            .mat_path
+            .clone()
+            .or_else(|| info.diffuse.clone())
+            .unwrap_or_else(|| "NIF Material".to_string());
+        // Effects often start invisible and are faded in by an animation.
+        if info.alpha_blend && info.alpha == 0.0 {
+            self.diagnostics.push(format!(
+                "material '{}' is fully transparent until animated",
+                name
+            ));
+        }
+        NifMaterial {
+            name,
+            diffuse,
+            normal,
+            orm,
+            base: base_material(info),
         }
     }
 }
 
+fn base_material(info: &MaterialInfo) -> BethesdaMaterial {
+    let mut material = BethesdaMaterial {
+        alpha_threshold: if info.alpha_test {
+            info.alpha_threshold as f32 / 255.0
+        } else {
+            -1.0
+        },
+        vertex_alpha_weight: if info.vertex_alpha { 1.0 } else { 0.0 },
+        decal: info.decal,
+        ..default()
+    };
+    if info.alpha_blend {
+        material.base_color_factor.alpha = info.alpha;
+        material.blend = Some(Blend {
+            src: blend_factor(info.src_blend),
+            dst: blend_factor(info.dst_blend),
+            depth_write: info.depth_write,
+        });
+    }
+    if let Some(unlit) = &info.unlit {
+        let [r, g, b] = unlit.tint.map(|c| c.max(0.0).powf(SRGB_GAMMA));
+        material.base_color_factor = LinearRgba::new(r, g, b, material.base_color_factor.alpha);
+        material.unlit = 1.0;
+        material.vertex_color_weight = 1.0;
+        if let Some(f) = unlit.falloff {
+            material.falloff = Vec4::new(f.start, f.stop, f.start_opacity, f.stop_opacity);
+        }
+    }
+    material
+}
+
+/// Matches the vertex colour conversion in the shader.
+const SRGB_GAMMA: f32 = 2.2;
+
+/// See [`MaterialInfo::src_blend`].
+fn blend_factor(value: u8) -> BlendFactor {
+    match value {
+        0 => BlendFactor::One,
+        1 => BlendFactor::Zero,
+        2 => BlendFactor::Src,
+        3 => BlendFactor::OneMinusSrc,
+        4 => BlendFactor::Dst,
+        5 => BlendFactor::OneMinusDst,
+        6 => BlendFactor::SrcAlpha,
+        7 => BlendFactor::OneMinusSrcAlpha,
+        8 => BlendFactor::DstAlpha,
+        9 => BlendFactor::OneMinusDstAlpha,
+        10 => BlendFactor::SrcAlphaSaturated,
+        _ => BlendFactor::One,
+    }
+}
+
 /// Second half of [`nif_to_scene`]: resolve materials and textures from
-/// `files` and assemble the scene.
-pub fn scene_from_built(built: BuiltModel, files: &HashMap<String, Vec<u8>>) -> NifSceneData {
+/// `files` and assemble the model.
+pub fn scene_from_built(built: BuiltModel, files: &HashMap<String, Vec<u8>>) -> NifModel {
     let missing_mats = built
         .materials
         .iter()
@@ -227,30 +375,19 @@ pub fn scene_from_built(built: BuiltModel, files: &HashMap<String, Vec<u8>>) -> 
         cache: HashMap::new(),
         diagnostics: Vec::new(),
     };
-    let materials: Vec<MaterialDesc> = built
+    let materials: Vec<NifMaterial> = built
         .materials
         .iter()
         .map(|m| builder.material(m))
         .collect();
-    let instances = built
-        .meshes
-        .iter()
-        .enumerate()
-        .map(|(i, m)| InstanceDesc {
-            object_id: i as u32,
-            ..InstanceDesc::new(i, m.material)
-        })
-        .collect();
     for d in &builder.diagnostics {
         log::warn!("{}", d);
     }
-    NifSceneData {
-        scene: SceneData {
-            meshes: built.meshes.into_iter().map(|m| m.mesh).collect(),
-            images: builder.images,
-            materials,
-            instances,
-        },
+    NifModel {
+        meshes: built.meshes,
+        images: builder.images,
+        materials,
+        bounds: built.bounds,
         diagnostics: builder.diagnostics,
     }
 }

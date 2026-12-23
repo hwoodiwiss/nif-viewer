@@ -6,7 +6,7 @@
   APIs unless the task explicitly requires a change. Keep JS interop and Rust WASM
   exports compatible with the wrapper.
 - Package browser-native ES modules (`wasm-pack --target web`), the matching WASM
-  binary, and required shaders as static web assets under `_content/NifViewer.Blazor/`.
+  binary as static web assets under `_content/NifViewer.Blazor/`.
   Do not substitute bundler-target output from `pkg` for `pkg-web`.
 - Respect viewer initialization ordering: initialize/attach before queuing rendering,
   and report dependency failures through the existing load-result contract.
@@ -27,7 +27,7 @@ dotnet pack nif-viewer-blazor/NifViewer.Blazor -c Release -o artifacts -m:1
   were observed racing while wasm-pack wrote that directory.
 - `NifViewerWasm.targets` rebuilds WASM when tracked Rust inputs are newer. Do not use
   `SkipNifViewerWasmBuild=true` unless matching assets have already been built and checked.
-- For flag/shader/build-configuration changes, explicitly rebuild WASM if the target's
+- For flag/build-configuration changes, explicitly rebuild WASM if the target's
   incremental input list does not cover the changed files.
 - Use a new package version for changed assets to avoid stale global NuGet caches.
   Preserve a version bump already made by the user rather than resetting it.

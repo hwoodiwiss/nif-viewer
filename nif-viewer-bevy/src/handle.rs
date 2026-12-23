@@ -1,22 +1,24 @@
-//! Per-viewer command queue and status events.
+//! Viewer command queue and status events, shared between the host and the
+//! Bevy app.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use scene_renderer::{CapturedImage, UploadReport};
-use scene_types::{Camera, DirectionalLight, SceneData};
+use bevy::prelude::*;
+use nif_scene::NifModel;
+
+use crate::light::LightSettings;
 
 /// Identifies a [`ViewerHandle::replace_scene`] request.
 pub type LoadTicket = u64;
 
-const MAX_PENDING_CAPTURES: usize = 4;
 const MAX_EVENTS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewerState {
     Initializing,
     Ready,
+    /// The window or canvas has no area to draw to.
     Suspended,
     DeviceLost(String),
     Failed(String),
@@ -34,6 +36,14 @@ impl ViewerState {
             ViewerState::Disposed => "disposed",
         }
     }
+
+    /// Rendering has stopped for good.
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            ViewerState::DeviceLost(_) | ViewerState::Failed(_) | ViewerState::Disposed
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,56 +53,36 @@ pub enum ViewerEvent {
     SceneSuperseded {
         ticket: LoadTicket,
     },
-    /// The scene is uploaded and now current; the previous one was released.
+    /// The scene is spawned and now current; the previous one was removed.
     SceneUploaded {
         ticket: LoadTicket,
-        report: UploadReport,
     },
-    /// Upload failed; the previous scene remains visible.
+    /// The scene cannot be displayed; the previous one remains visible.
     SceneFailed {
         ticket: LoadTicket,
         error: String,
     },
-    /// The first frame containing the scene was submitted (not proof of
-    /// presentation or visual correctness).
+    /// A frame was submitted with the scene's meshes, materials and pipelines
+    /// all ready (not proof of presentation or visual correctness).
     FirstFrameSubmitted {
         ticket: LoadTicket,
-        frame: u64,
     },
-    CaptureReady(CapturedImage),
-    CaptureFailed(String),
-}
-
-/// Directional light plus viewer-side animation.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LightSettings {
-    pub light: DirectionalLight,
-    /// Rotate the direction 0.5° per frame about +Y.
-    pub auto_orbit: bool,
-}
-
-impl Default for LightSettings {
-    fn default() -> Self {
-        Self {
-            light: DirectionalLight::default(),
-            auto_orbit: true,
-        }
-    }
 }
 
 pub(crate) struct PendingScene {
     pub ticket: LoadTicket,
-    pub scene: SceneData,
+    pub model: NifModel,
     pub frame_camera: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Commands {
     pub scene: Option<PendingScene>,
-    pub camera: Option<Camera>,
     pub camera_speed: Option<f32>,
     pub light: Option<LightSettings>,
-    pub captures: VecDeque<String>,
+    pub lightbox: Option<bool>,
+    pub single_pass: Option<bool>,
+    pub panel_visible: Option<bool>,
 }
 
 struct Shared {
@@ -106,11 +96,11 @@ struct Shared {
 /// Cloneable handle for issuing commands to one viewer and observing it.
 ///
 /// Commands issued before the viewer is ready are queued: settings coalesce
-/// to the latest value, at most one scene is pending (older requests are
-/// superseded) and capture requests are bounded.
-#[derive(Clone)]
+/// to the latest value, and at most one scene is pending (older requests are
+/// superseded).
+#[derive(Resource, Clone)]
 pub struct ViewerHandle {
-    shared: Rc<RefCell<Shared>>,
+    shared: Arc<Mutex<Shared>>,
 }
 
 impl Default for ViewerHandle {
@@ -122,7 +112,7 @@ impl Default for ViewerHandle {
 impl ViewerHandle {
     pub fn new() -> Self {
         Self {
-            shared: Rc::new(RefCell::new(Shared {
+            shared: Arc::new(Mutex::new(Shared {
                 state: ViewerState::Initializing,
                 commands: Commands::default(),
                 events: VecDeque::new(),
@@ -132,19 +122,23 @@ impl ViewerHandle {
         }
     }
 
-    pub fn state(&self) -> ViewerState {
-        self.shared.borrow().state.clone()
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queue a scene to replace the current one. With `frame_camera`, the
-    /// camera and navigation speed are fitted to the scene bounds.
-    pub fn replace_scene(&self, scene: SceneData, frame_camera: bool) -> LoadTicket {
-        let mut shared = self.shared.borrow_mut();
+    pub fn state(&self) -> ViewerState {
+        self.lock().state.clone()
+    }
+
+    /// Queue a model to replace the current one. With `frame_camera`, the
+    /// camera and navigation speed are fitted to the model bounds.
+    pub fn replace_scene(&self, model: NifModel, frame_camera: bool) -> LoadTicket {
+        let mut shared = self.lock();
         let ticket = shared.next_ticket;
         shared.next_ticket += 1;
         if let Some(old) = shared.commands.scene.replace(PendingScene {
             ticket,
-            scene,
+            model,
             frame_camera,
         }) {
             push_event(
@@ -155,54 +149,44 @@ impl ViewerHandle {
         ticket
     }
 
-    pub fn set_camera(&self, camera: Camera) {
-        self.shared.borrow_mut().commands.camera = Some(camera);
-    }
-
     pub fn set_camera_speed(&self, speed: f32) {
-        self.shared.borrow_mut().commands.camera_speed = Some(speed);
+        self.lock().commands.camera_speed = Some(speed);
     }
 
     pub fn set_light(&self, light: LightSettings) {
-        self.shared.borrow_mut().commands.light = Some(light);
+        self.lock().commands.light = Some(light);
     }
 
-    /// Capture the next presented frame. Returns false when too many
-    /// captures are already pending.
-    pub fn request_capture(&self, label: &str) -> bool {
-        let mut shared = self.shared.borrow_mut();
-        if shared.commands.captures.len() >= MAX_PENDING_CAPTURES {
-            push_event(
-                &mut shared.events,
-                ViewerEvent::CaptureFailed("too many pending captures".into()),
-            );
-            return false;
-        }
-        shared.commands.captures.push_back(label.to_string());
-        true
+    /// Show the model in a white box with softer light.
+    pub fn set_lightbox(&self, shown: bool) {
+        self.lock().commands.lightbox = Some(shown);
+    }
+
+    /// See [`crate::SinglePass`].
+    pub fn set_single_pass(&self, enabled: bool) {
+        self.lock().commands.single_pass = Some(enabled);
+    }
+
+    /// Show the control panel, if the app has one.
+    pub fn set_panel_visible(&self, visible: bool) {
+        self.lock().commands.panel_visible = Some(visible);
     }
 
     /// Take queued events (oldest first). At most 256 are retained.
     pub fn drain_events(&self) -> Vec<ViewerEvent> {
-        self.shared.borrow_mut().events.drain(..).collect()
+        self.lock().events.drain(..).collect()
     }
 
     /// Resolves when the viewer is ready, or with an error if it fails.
     pub fn wait_ready(&self) -> impl std::future::Future<Output = Result<(), String>> {
         let (sender, receiver) = futures::channel::oneshot::channel();
         {
-            let mut shared = self.shared.borrow_mut();
-            match &shared.state {
-                ViewerState::Ready | ViewerState::Suspended => {
-                    let _ = sender.send(Ok(()));
+            let mut shared = self.lock();
+            match ready_result(&shared.state) {
+                Some(result) => {
+                    let _ = sender.send(result);
                 }
-                ViewerState::Failed(e) | ViewerState::DeviceLost(e) => {
-                    let _ = sender.send(Err(e.clone()));
-                }
-                ViewerState::Disposed => {
-                    let _ = sender.send(Err("viewer disposed".into()));
-                }
-                ViewerState::Initializing => shared.ready_waiters.push(sender),
+                None => shared.ready_waiters.push(sender),
             }
         }
         async move {
@@ -212,19 +196,15 @@ impl ViewerHandle {
         }
     }
 
+    /// Set the viewer state. Ignored once the viewer has failed, lost its
+    /// device or been disposed.
     pub(crate) fn set_state(&self, state: ViewerState) {
-        let mut shared = self.shared.borrow_mut();
-        if shared.state == state {
+        let mut shared = self.lock();
+        if shared.state == state || shared.state.is_terminal() {
             return;
         }
         shared.state = state.clone();
-        let result = match &state {
-            ViewerState::Ready | ViewerState::Suspended => Some(Ok(())),
-            ViewerState::Failed(e) | ViewerState::DeviceLost(e) => Some(Err(e.clone())),
-            ViewerState::Disposed => Some(Err("viewer disposed".into())),
-            ViewerState::Initializing => None,
-        };
-        if let Some(result) = result {
+        if let Some(result) = ready_result(&state) {
             for waiter in shared.ready_waiters.drain(..) {
                 let _ = waiter.send(result.clone());
             }
@@ -233,11 +213,20 @@ impl ViewerHandle {
     }
 
     pub(crate) fn take_commands(&self) -> Commands {
-        std::mem::take(&mut self.shared.borrow_mut().commands)
+        std::mem::take(&mut self.lock().commands)
     }
 
     pub(crate) fn emit(&self, event: ViewerEvent) {
-        push_event(&mut self.shared.borrow_mut().events, event);
+        push_event(&mut self.lock().events, event);
+    }
+}
+
+fn ready_result(state: &ViewerState) -> Option<Result<(), String>> {
+    match state {
+        ViewerState::Ready | ViewerState::Suspended => Some(Ok(())),
+        ViewerState::Failed(e) | ViewerState::DeviceLost(e) => Some(Err(e.clone())),
+        ViewerState::Disposed => Some(Err("viewer disposed".into())),
+        ViewerState::Initializing => None,
     }
 }
 
@@ -252,26 +241,27 @@ fn push_event(events: &mut VecDeque<ViewerEvent>, event: ViewerEvent) {
 mod tests {
     use super::*;
 
+    fn empty_model() -> NifModel {
+        NifModel {
+            meshes: Vec::new(),
+            images: Vec::new(),
+            materials: Vec::new(),
+            bounds: Default::default(),
+            diagnostics: Vec::new(),
+        }
+    }
+
     #[test]
     fn newer_scene_supersedes_pending_one() {
         let handle = ViewerHandle::new();
-        let first = handle.replace_scene(SceneData::default(), true);
-        let second = handle.replace_scene(SceneData::default(), true);
+        let first = handle.replace_scene(empty_model(), true);
+        let second = handle.replace_scene(empty_model(), true);
         assert!(second > first);
         let events = handle.drain_events();
         assert!(
             matches!(events.as_slice(), [ViewerEvent::SceneSuperseded { ticket }] if *ticket == first)
         );
         assert_eq!(handle.take_commands().scene.unwrap().ticket, second);
-    }
-
-    #[test]
-    fn captures_are_bounded() {
-        let handle = ViewerHandle::new();
-        for _ in 0..MAX_PENDING_CAPTURES {
-            assert!(handle.request_capture("x"));
-        }
-        assert!(!handle.request_capture("x"));
     }
 
     #[test]
@@ -284,5 +274,13 @@ mod tests {
         let wait = failed.wait_ready();
         failed.set_state(ViewerState::Failed("boom".into()));
         assert_eq!(futures::executor::block_on(wait), Err("boom".into()));
+    }
+
+    #[test]
+    fn failure_is_final() {
+        let handle = ViewerHandle::new();
+        handle.set_state(ViewerState::DeviceLost("gone".into()));
+        handle.set_state(ViewerState::Ready);
+        assert_eq!(handle.state(), ViewerState::DeviceLost("gone".into()));
     }
 }

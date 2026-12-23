@@ -1,43 +1,4 @@
-use crate::camera::normalize_or;
-use crate::MeshData;
-
-/// A mesh with every attribute present, ready for GPU upload.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PreparedMesh {
-    pub positions: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
-    pub uvs: Vec<[f32; 2]>,
-    pub tangents: Vec<[f32; 4]>,
-    pub colors: Vec<[f32; 4]>,
-    pub indices: Vec<u32>,
-}
-
-/// Fill missing attributes: smooth normals, `[0,0]` UVs, white colours and
-/// UV-derived tangents. Supplied attributes are preserved. Assumes the mesh
-/// passed [`crate::SceneData::validate`].
-pub fn prepare_mesh(mesh: &MeshData) -> PreparedMesh {
-    let n = mesh.positions.len();
-    let normals = match &mesh.normals {
-        Some(normals) => normals
-            .iter()
-            .map(|&v| normalize_or(v, [0.0, 1.0, 0.0]))
-            .collect(),
-        None => compute_normals(&mesh.positions, &mesh.indices),
-    };
-    let uvs = mesh.uv0.clone().unwrap_or_else(|| vec![[0.0, 0.0]; n]);
-    let tangents = match &mesh.tangents {
-        Some(t) => t.clone(),
-        None => generate_tangents(&mesh.positions, &normals, &uvs, &mesh.indices),
-    };
-    PreparedMesh {
-        positions: mesh.positions.clone(),
-        normals,
-        uvs,
-        tangents,
-        colors: mesh.colors.clone().unwrap_or_else(|| vec![[1.0; 4]; n]),
-        indices: mesh.indices.clone(),
-    }
-}
+//! Vertex normal and tangent generation.
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -53,6 +14,15 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub(crate) fn normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = dot(v, v).sqrt();
+    if len > 1e-6 && len.is_finite() {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
 }
 
 fn add_assign(a: &mut [f32; 3], b: [f32; 3]) {
@@ -219,21 +189,5 @@ mod tests {
             assert!(dot([t[0], t[1], t[2]], *n).abs() < 1e-6);
             assert_eq!(t[3].abs(), 1.0);
         }
-    }
-
-    #[test]
-    fn supplied_attributes_are_preserved() {
-        let (p, uv, i) = quad();
-        let mesh = MeshData {
-            positions: p,
-            indices: i,
-            uv0: Some(uv),
-            tangents: Some(vec![[0.0, 1.0, 0.0, -1.0]; 4]),
-            colors: Some(vec![[0.5, 0.25, 1.0, 1.0]; 4]),
-            ..MeshData::default()
-        };
-        let prepared = prepare_mesh(&mesh);
-        assert_eq!(prepared.tangents, vec![[0.0, 1.0, 0.0, -1.0]; 4]);
-        assert_eq!(prepared.colors, vec![[0.5, 0.25, 1.0, 1.0]; 4]);
     }
 }

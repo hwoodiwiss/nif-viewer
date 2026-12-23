@@ -2,23 +2,59 @@
 @using Microsoft.JSInterop
 @inject NifViewerInterop Interop
 
-<canvas id="@Id" style="@Style"></canvas>
+<div class="nif-viewer" style="position: relative; @Style">
+    <canvas id="@Id" style="display: block; width: 100%; height: 100%;"></canvas>
+    @if (_starting && ShowLoadingStatus)
+    {
+        <div class="nif-viewer-status" role="status">
+            @if (LoadingContent is not null)
+            {
+                @LoadingContent(_progress)
+            }
+            else
+            {
+                <span>@(_progress.IsComplete ? "Starting viewer…" : "Downloading viewer…")</span>
+                <progress max="1" value="@(_progress.IsComplete ? null : FormatFraction(_progress.Fraction))" aria-label="Viewer loading"></progress>
+                @* Hidden from screen readers, which would announce every change. *@
+                <span class="nif-viewer-status-detail" aria-hidden="true">@Detail</span>
+            }
+        </div>
+    }
+    else if (InitializationError is not null && ShowLoadingStatus && !OnInitializationFailed.HasDelegate)
+    {
+        <div class="nif-viewer-status" role="alert">Viewer failed to start: @InitializationError.Split('\n')[0]</div>
+    }
+</div>
 
 @code {
     /// <summary>Canvas element id; auto-generated if not set.</summary>
     [Parameter]
     public string Id { get; set; } = $"nif-canvas-{Guid.NewGuid():N}";
 
-    /// <summary>Inline style for the canvas.</summary>
+    /// <summary>Inline style for the element containing the canvas, which fills it.</summary>
     [Parameter]
     public string Style { get; set; } = "width: 100%; aspect-ratio: 16/9;";
 
     /// <summary>
-    /// Raised when the viewer cannot start (for example, no WebGPU adapter or
-    /// missing shader assets). The message is also kept in <see cref="InitializationError"/>.
+    /// Raised when the viewer cannot start (for example, no WebGPU
+    /// adapter). The message is also kept in <see cref="InitializationError"/>.
     /// </summary>
     [Parameter]
     public EventCallback<string> OnInitializationFailed { get; set; }
+
+    /// <summary>
+    /// Whether to show progress over the canvas until the viewer has started, and
+    /// the error if it cannot start and <see cref="OnInitializationFailed"/> is not set.
+    /// </summary>
+    [Parameter]
+    public bool ShowLoadingStatus { get; set; } = true;
+
+    /// <summary>Replaces the default loading status.</summary>
+    [Parameter]
+    public RenderFragment<NifViewerDownloadProgress>? LoadingContent { get; set; }
+
+    private bool _starting = true;
+    private NifViewerDownloadProgress _progress = new(0, null);
 
     /// <summary>The initialisation failure message, or null if the viewer started or is still starting.</summary>
     public string? InitializationError { get; private set; }
@@ -29,7 +65,8 @@
         {
             try
             {
-                await Interop.InitializeAsync();
+                await Interop.InitializeAsync(new Progress<NifViewerDownloadProgress>(ShowProgress));
+                ShowProgress(_progress with { TotalBytes = _progress.BytesReceived });
                 await Interop.AttachAsync(Id);
             }
             catch (JSException ex)
@@ -37,6 +74,37 @@
                 InitializationError = ex.Message;
                 await OnInitializationFailed.InvokeAsync(ex.Message);
             }
+            finally
+            {
+                _starting = false;
+                StateHasChanged();
+            }
+        }
+    }
+
+    private void ShowProgress(NifViewerDownloadProgress progress)
+    {
+        // Reports can arrive after the download is known to be complete.
+        if (_starting && !_progress.IsComplete)
+        {
+            _progress = progress;
+            InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private static string? FormatFraction(double? fraction) =>
+        fraction?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+
+    private string Detail
+    {
+        get
+        {
+            if (_progress.IsComplete || _progress.BytesReceived == 0)
+            {
+                return "";
+            }
+            var received = $"{_progress.BytesReceived / 1e6:0.0}";
+            return _progress.TotalBytes is { } total ? $"{received} of {total / 1e6:0.0} MB" : $"{received} MB";
         }
     }
 
@@ -47,6 +115,12 @@
     public Task SetCameraSpeedAsync(float speed) => Interop.SetCameraSpeedAsync(speed);
 
     public Task SetLightAsync(NifLightSettings settings) => Interop.SetLightAsync(settings);
+
+    /// <summary>Shows or hides the control panel drawn on the canvas (hidden by default).</summary>
+    public Task SetControlsVisibleAsync(bool visible) => Interop.SetControlsVisibleAsync(visible);
+
+    /// <summary>Shows or hides a white light box around the model.</summary>
+    public Task SetLightboxAsync(bool shown) => Interop.SetLightboxAsync(shown);
 
     /// <summary>Viewer lifecycle state and the latest load's progress.</summary>
     public Task<NifViewerStatus> GetStatusAsync() => Interop.GetStatusAsync();

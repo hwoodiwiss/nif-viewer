@@ -15,16 +15,24 @@ public sealed class NifViewerInterop(IJSRuntime jsRuntime) : IAsyncDisposable
     private async ValueTask<IJSObjectReference> GetModuleAsync() =>
         _module ??= await jsRuntime.InvokeAsync<IJSObjectReference>("import", ModulePath);
 
-    /// <summary>Loads the interop module and initializes the wasm runtime. Idempotent.</summary>
-    public async Task InitializeAsync()
+    /// <summary>
+    /// Downloads and initializes the wasm module. Idempotent. Other members do this
+    /// on first use; call it earlier to download ahead of showing a viewer.
+    /// </summary>
+    public Task InitializeAsync() => InitializeAsync(null);
+
+    /// <inheritdoc cref="InitializeAsync()"/>
+    /// <param name="progress">Receives download progress, unless already downloaded.</param>
+    public async Task InitializeAsync(IProgress<NifViewerDownloadProgress>? progress)
     {
         var module = await GetModuleAsync();
-        await module.InvokeVoidAsync("init");
+        using var progressRef = progress is null ? null : DotNetObjectReference.Create(new ProgressBridge(progress));
+        await module.InvokeVoidAsync("init", progressRef);
     }
 
     /// <summary>
     /// Starts the renderer attached to the canvas with the given element id.
-    /// Completes once the GPU device, shaders and pipelines are ready; throws a
+    /// Completes once the GPU device is ready; throws a
     /// <see cref="JSException"/> if initialisation fails (for example, no WebGPU adapter).
     /// </summary>
     public async Task AttachAsync(string canvasId)
@@ -60,6 +68,22 @@ public sealed class NifViewerInterop(IJSRuntime jsRuntime) : IAsyncDisposable
     {
         var module = await GetModuleAsync();
         await module.InvokeVoidAsync("setCameraSpeed", speed);
+    }
+
+    /// <summary>
+    /// Shows or hides the control panel drawn on the canvas (hidden by default).
+    /// </summary>
+    public async Task SetControlsVisibleAsync(bool visible)
+    {
+        var module = await GetModuleAsync();
+        await module.InvokeVoidAsync("setControlsVisible", visible);
+    }
+
+    /// <summary>Shows or hides a white light box around the model.</summary>
+    public async Task SetLightboxAsync(bool shown)
+    {
+        var module = await GetModuleAsync();
+        await module.InvokeVoidAsync("setLightbox", shown);
     }
 
     /// <summary>
@@ -102,6 +126,13 @@ public sealed class NifViewerInterop(IJSRuntime jsRuntime) : IAsyncDisposable
     }
 
     private sealed record LoadResultDto(string[]? Missing, long Ticket);
+
+    /// <summary>Exposes an <see cref="IProgress{T}"/> to JS.</summary>
+    private sealed class ProgressBridge(IProgress<NifViewerDownloadProgress> progress)
+    {
+        [JSInvokable]
+        public void Report(long received, long? total) => progress.Report(new(received, total));
+    }
 
     /// <summary>Exposes an <see cref="INifDependencyResolver"/> to JS.</summary>
     private sealed class ResolverBridge(INifDependencyResolver resolver)

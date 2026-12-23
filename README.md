@@ -2,47 +2,26 @@
 
 ## Repository layout
 
-The renderer is split into reusable crates that know nothing about NIF files,
-plus the NIF-specific application layer:
+NIF files are converted to [Bevy](https://bevyengine.org) meshes, images and
+materials, and displayed by a small Bevy plugin (wgpu natively, WebGPU in the
+browser):
 
 | Crate | Owns |
 |---|---|
-| `scene-types` | Renderer-neutral CPU scene descriptors (`SceneData`, `MeshData`, `ImageData`, `MaterialDesc`, `InstanceDesc`), camera/light values, validation, normal/tangent preparation. No GPU, windowing or I/O. |
-| `scene-renderer` | `GpuContext`, `Renderer` (typed generational `SceneId` handles, transactional uploads, material types registered by key with per-type pipelines, draws batched by material), `RenderView`, frame encoding into caller-owned encoders, exact-frame capture/readback, and its shader package (`scene-renderer/shaders`: prelude defining the material ABI, compose pass, stock `basic` diffuse/normal material). No window, files or URLs. |
-| `scene-viewer` | Optional host layer: `SurfacePresenter`, `Viewer`, `ViewerHandle` command/status queue, keyboard navigation, shader loading from a directory or base URL, and a winit `ViewerApp` runner. |
-| `nif-scene` | NIF/`.mesh`/`.mat` parsing (`nif`), staged dependency sessions (`load_session`), DDS decoding and ORM packing (`textures`), the `bethesda-pbr` material type (`materials`, WGSL in `nif-scene/shaders`), NIF → `SceneData` conversion (`nif_scene::nif_to_scene`) and native data-folder resolution (`disk`). No GPU, window or browser code. |
-| `nif-viewer-lib` | Entry points only: native `run()` and the wasm-bindgen exports, orchestrating `nif-scene` and `scene-viewer`. Re-exports `nif` for compatibility. |
+| `nif-scene` | NIF/`.mesh`/`.mat` parsing (`nif`), staged dependency sessions (`load_session`), DDS decoding and ORM packing (`textures`), NIF → `NifModel` conversion (`nif_scene::nif_to_scene`: Bevy `Mesh`/`Image` assets plus `NifModel::spawn`), `BethesdaMaterial` and its shader (`materials`), and native data-folder resolution (`disk`). No window or browser code. |
+| `nif-viewer-bevy` | `ViewerPlugin`: camera, mouse, keyboard and controller navigation, light, light box, load status and capture, controlled through a `ViewerHandle` command/status queue. `ControlPanelPlugin` adds the on-screen controls. `viewer_app` builds a windowed app with both, `headless::HeadlessViewer` renders offscreen. |
+| `nif-viewer-lib` | Entry points only: native `run()` and the wasm-bindgen exports. Re-exports `nif` for compatibility. |
 | `nif-viewer-app` | Native executable (initialises logging, calls `nif_viewer_lib::run`). |
 
-Dependency direction: `nif-viewer-lib → {nif-scene, scene-viewer}`,
-`scene-viewer → scene-renderer → scene-types`, `nif-scene → scene-types`.
-The renderer accepts only decoded in-memory images (`ImageData`: RGBA8 plus
-colour space); game texture formats such as DDS are decoded in `nif-scene`.
-See `scene-renderer/src/lib.rs` for the frame/capture contract and
-`scene-types/src/lib.rs` for coordinate, matrix, UV, tangent and colour conventions.
+Dependency direction: `nif-viewer-lib → nif-viewer-bevy → nif-scene`.
 
-### Materials
+### Using the models in another Bevy app
 
-The renderer owns the frame: passes, camera and light uniforms, vertex and
-instance layout, and output encoding. Its WGSL prelude
-(`scene-renderer/shaders/prelude.wgsl`, shader ABI 2) defines that contract
-and helpers such as `standard_vertex`, `tone_map` and `decode_normal`.
-Material types own their shading: a `MaterialTypeDesc` declares a key, WGSL
-source and bindings (texture slots with colour space and fallback texel, plus
-an optional uniform block), and is registered with
-`Renderer::register_material_type`. Materials refer to their type by string
-key, so scenes stay serialisable and the renderer batches draws by type.
-
-- `basic` (stock, `scene_renderer::stock::BasicMaterial`): diffuse + normal
-  map, Lambert lighting.
-- `bethesda-pbr` (`nif_scene::materials`): Cook-Torrance GGX with packed ORM,
-  used for all NIF materials.
-
-Shader and material packages share one manifest format: `files` for renderer
-stages, `materials` for type key → WGSL file.
-
-Minimal offscreen consumer (no window or NIF code):
-`cargo run -p scene-renderer --example offscreen_triangle`.
+`nif-scene` does not need the viewer. Add `BethesdaMaterialPlugin` after
+`DefaultPlugins`, convert with `nif_to_scene`, and call `NifModel::spawn` from a
+system; despawning the returned root removes the model. `BethesdaMaterial`
+tone-maps in its shader, so give the camera `Tonemapping::None`. To use another
+material, spawn from the public `NifModel` fields instead.
 
 ## Prerequisites
 
@@ -76,10 +55,9 @@ Native environment variables:
 | Variable | Effect |
 |---|---|
 | `NIF_PATH` | NIF file to load at startup (CLI arg takes precedence) |
-| `NIF_VIEWER_SHADER_DIR` | Directory containing the renderer's shader `manifest.json`. Otherwise `<exe dir>/shaders`, `./shaders`, then (development builds) `scene-renderer/shaders` are searched |
-| `NIF_VIEWER_MATERIAL_DIR` | Directory containing the NIF material package's `manifest.json`. Otherwise `<exe dir>/materials/nif`, `./materials/nif`, then (development builds) `nif-scene/shaders` are searched |
-| `NIF_CAPTURE=<frame#>` | Automatically capture that frame number to `screenshot_NNNN_frame_{scene,output}.png` in the working directory (linear scene colour converted to sRGB, and the presented output when the surface allows copies) — useful for headless/scripted rendering checks |
-| `NIF_CAM_SPEED=<f32>` | Camera navigation speed; overrides the automatic scale-aware default (`bounding radius / 50`) applied when a model loads |
+| `NIF_CAPTURE=<frame#>` | Capture that frame, or the first later one showing the model, to `screenshot_NNNN_frame_output.png` in the working directory; useful for scripted rendering checks |
+| `NIF_CAM_SPEED=<f32>` | Camera navigation speed, in units per 1/60 second; overrides the automatic scale-aware default (`bounding radius / 50`) applied when a model loads |
+| `NIF_LIGHTBOX=1` | Show the light box at startup |
 | `NIF_LIGHT_COLOR="r,g,b"` | Directional light colour as 0-1 floats (e.g. `"1,0.2,0.2"`) |
 | `NIF_LIGHT_DIR="x,y,z"` | Direction the light travels (normalized internally); setting this disables the slow auto-orbit |
 | `NIF_LIGHT_INTENSITY=<f32>` | Light intensity (default 8.0) |
@@ -89,33 +67,86 @@ Native environment variables:
 `Backspace` captures the next frame interactively at any time. `[` / `]` halve /
 double the camera speed at runtime (the new value is logged).
 
+### Controls
+
+These work in the native viewer and, after clicking the canvas, in the browser.
+
+| Action | Mouse | Keyboard |
+|---|---|---|
+| Rotate the model | Left drag | I/J/K/L |
+| Move the model | Shift + left drag, or middle drag | Shift + I/J/K/L |
+| Look around | Right drag | Arrow keys |
+| Move the camera | Wheel (forward/back) | WASD, E/Space up, Q/Ctrl down |
+| Move faster / slower | | Hold Shift / C |
+| Halve / double the speed | | `[` / `]` |
+| Switch between Fly and Orbit | | O |
+| Frame the model | | F |
+| Reset the camera and model | | Home |
+| Show / hide the light box | Control panel | B |
+| Show / hide the control panel | | U |
+| Screenshot | | Backspace |
+
+In Fly mode (the default) the camera moves freely; in Orbit mode it turns
+around the point it is looking at. Keys refer to positions on a US keyboard.
+
+**Controller**
+
+Connect a standard controller; browsers report it once a button is pressed.
+
+| Input | Action |
+|---|---|
+| Left stick | Move the camera |
+| Right stick | Look around |
+| Left / right trigger | Move down / up |
+| Hold a shoulder button + right stick | Rotate the model |
+| A (Xbox) / Cross | Frame the model |
+| B / Circle | Reset the camera and model |
+| X / Square | Show / hide the light box |
+| Y / Triangle | Switch between Fly and Orbit |
+
+The control panel needs a mouse or keyboard.
+
+Building the native app on Linux needs the `libudev` development files for this.
+
+A panel drawn with Bevy's Feathers widgets controls the speed (relative to the
+default for the model), light colour, intensity, ambient light, direction and auto-orbit, and
+the light box: a white box around the model that also softens the light. "Single
+render pass" is for testing: turn it off to draw transparent meshes in a second
+pass, which some GPUs get wrong in the browser. The
+panel is left out of screenshots. In the browser it is hidden until the page
+calls `set_controls_visible(true)`.
+
 ### Rendering
 
-Materials use Bethesda-style roughness/metalness PBR (Cook-Torrance GGX),
-the `bethesda-pbr` material type from `nif-scene`.
+NIF materials use `BethesdaMaterial`: roughness/metalness PBR (Cook-Torrance
+GGX) in `nif-scene/src/bethesda_pbr.wesl`.
 Alongside `_color` and `_normal`, the `_rough`, `_metal` and `_ao` greyscale
 maps are resolved from `.mat` files (or heuristically) and packed CPU-side
 into a single linear ORM texture (R=AO, G=roughness, B=metalness); missing
 channels fall back to AO=1, roughness≈0.78, metalness=0. Lighting is a
 single configurable directional light plus constant ambient, Reinhard
-tone-mapped into a linear `Rgba16Float` scene-colour target (rendered at 2×
-resolution); a compose pass resamples it to the output and gamma-encodes
-manually when the output format is non-sRGB. Missing tangents are generated
-on the CPU from UVs, with handedness preserved.
+tone-mapped in the shader, with 4x MSAA and per-sample shading. Missing
+tangents are generated on the CPU from UVs, with handedness preserved.
 
-Known limitations: NIF alpha blend/test flags are carried into the scene as
-`AlphaMode::Blend`/`Mask` but drawn opaque (each upload reports a diagnostic);
-NIF vertex colours are preserved but not applied; NIF two-sided flags are not
+Transparency follows `NiAlphaProperty`: its blend factors and alpha test, with
+blended meshes drawn after the others, farthest first. Fallout 3-era unlit
+shaders (`BSShaderNoLightingProperty`) show their texture, vertex colour and
+emissive colour without lighting.
+
+Known limitations: blended meshes are sorted as a whole, so overlapping parts of
+one mesh can mix in the wrong order; materials that start with zero opacity stay
+invisible because animations are not played (each load reports a diagnostic);
+vertex colours are applied to unlit meshes only; NIF two-sided flags are not
 interpreted (all materials draw both faces).
 
 ### Regression tests
 
 `cargo test -p nif-viewer-lib --test regression` renders a generated NIF
 offscreen and compares conversion values, pixel samples and coverage against
-baselines recorded before the renderer was extracted into the `scene-*`
-crates. `cargo test -p scene-renderer --test offscreen` covers handles,
-rollback, captures, colour spaces and transforms. GPU tests skip without an
-adapter unless `NIF_VIEWER_REQUIRE_GPU=1`.
+baselines recorded with the earlier custom renderer.
+`cargo test -p nif-viewer-bevy --test offscreen` covers model replacement, load
+failure and captures. GPU tests skip without an adapter unless
+`NIF_VIEWER_REQUIRE_GPU=1`.
 
 For the browser path, build the webapp and run
 `node nif-viewer-webapp/scripts/webgpu-smoke.mjs <path to msedge/chrome>`; it
@@ -128,8 +159,8 @@ to an extracted data folder and run `cargo test -p nif-scene -- --ignored`.
 ## C# / Blazor NuGet package
 
 `nif-viewer-blazor/NifViewer.Blazor` is a Razor class library (net10.0 + net11.0 preview) that
-packages the wasm viewer for BlazorWasm consumers, including the interop JS and
-the renderer's shader manifest and WGSL files as static web assets. Build the wasm module and
+packages the wasm viewer for BlazorWasm consumers, including the interop JS, as
+static web assets. Build the wasm module and
 pack it (or just run `./build.ps1`, which does both):
 
 ```pwsh
@@ -164,18 +195,17 @@ wasm-pack build --release
 
 This produces `nif-viewer-lib/pkg`, an ES module exporting:
 
-- `attach(canvasId: string, shaderBaseUrl?: string, materialBaseUrl?: string): Promise<void>` — attach the renderer to an existing `<canvas>` element by id. Fetches the renderer's `manifest.json` and WGSL from `shaderBaseUrl` (default `"shaders/"`) and the NIF material package from `materialBaseUrl` (default `"materials/nif/"`), both relative to the page, and resolves once the viewer is ready; rejects with the initialisation error (e.g. no WebGPU adapter, missing or ABI-mismatched shaders). Calling it again re-homes the live canvas.
+- `attach(canvasId: string, shaderBaseUrl?: string, materialBaseUrl?: string): Promise<void>` — attach the renderer to an existing `<canvas>` element by id. Resolves once the viewer is ready; rejects with the initialisation error (e.g. no WebGPU adapter). The URLs are ignored (shaders are embedded) and remain for compatibility. Calling it again re-homes the live canvas.
 - `run_wasm()` — legacy entry point that creates and appends its own canvas.
 - `viewer_status(): object` — `{ state, error, load: { ticket, name, state, error, diagnostics } }`. Viewer `state`: `initializing` / `ready` / `suspended` / `device-lost` / `failed` / `disposed`. Load `state`: `queued` / `uploaded` / `rendered` (first frame submitted) / `failed` / `superseded`.
 - `set_camera_speed(speed: number)` — set the navigation speed (applied on the next frame; loading a model resets it to a scale-aware default of `bounding radius / 50`).
+- `set_controls_visible(visible: boolean)`: show the control panel on the canvas (hidden by default).
+- `set_lightbox(shown: boolean)`: show a white light box around the model.
 - `set_light(r, g, b, x, y, z, intensity, ambient, autoOrbit: boolean)` — configure the directional light: colour (0-1 floats), travel direction (normalized internally), intensity, constant ambient, and whether the direction slowly auto-orbits about the Y axis.
 - `parse_nif_structure(nifBytes: Uint8Array): object` — parse the raw block structure (header, block list with per-block fields and child refs, string table) without rendering; useful for introspection UIs.
 
 Commands issued before `attach` resolves are queued and applied once the
-viewer is ready. Serve the contents of `scene-renderer/shaders` at the shader
-base URL and `nif-scene/shaders` at the material base URL (each includes its
-`manifest.json`); the webapp's webpack config copies them to `dist/shaders`
-and `dist/materials/nif`.
+viewer is ready.
 
 ### Recommended: streaming session API
 
@@ -202,11 +232,7 @@ The loop: `begin` → stream each `pending()` file (`file_begin` → `file_chunk
 import init, { attach, load_nif } from "./pkg/nif_viewer_lib.js";
 export async function start(canvasId) {
   await init();
-  await attach(
-    canvasId,
-    new URL("./shaders/", import.meta.url).href,
-    new URL("./materials/nif/", import.meta.url).href,
-  );
+  await attach(canvasId);
 }
 export function load(name, bytes, files) { load_nif(name, bytes, files); }
 ```

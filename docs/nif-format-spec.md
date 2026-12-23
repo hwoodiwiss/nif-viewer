@@ -228,7 +228,7 @@ w = f32(n >> 30)            * (2/3)          - 1
   - `Num Effects`: u32 + refs — **only if BSVER < 130** (absent in FO4/76/SF: `#NI_BS_LT_FO4#`)
 - **Transform composition**: `world = parent_world * local`, where local applies `v' = rotation * (v * scale) + translation`. Traverse from root (block 0 typically, or footer roots), multiplying down.
 - Skippable for static rendering (use header Block Size array to skip unknown types blindly):
-  - `bhk*` (Havok collision) — complex, skip via block size
+  - `bhk*` (Havok collision; the Fallout 3-era blocks in `nif-scene/src/nif/blocks.rs` are decoded for the structure view only) — complex, skip via block size
   - `BSXFlags` (nif.xml:4847): inherits NiIntegerExtraData
   - `NiIntegerExtraData` (nif.xml:4842): `Name` (u32 string idx) + `Integer Data` (u32)
   - `NiExtraData` base: just `Name` (u32 string idx)

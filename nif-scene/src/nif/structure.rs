@@ -3,7 +3,8 @@
 
 use serde_json::{json, Value};
 
-use super::parser::{parse_blocks, AvObject, Block, GeoSource, ObjectNet};
+use super::blocks::{InterpolatorValue, KeyGroup, RigidBody, TextureMap, TEXTURE_SLOTS};
+use super::parser::{parse_blocks, AvFlags, AvObject, Block, GeoSource, ObjectNet, TriIndices};
 use super::reader::NifError;
 
 /// Parse a NIF and return a JSON description of its raw block structure.
@@ -91,6 +92,7 @@ fn av_fields(av: &AvObject) -> Value {
     json!({
         "name": av.net.name,
         "flags": av.flags.bits(),
+        "hidden": av.flags.contains(AvFlags::HIDDEN),
         "translation": av.translation,
         "rotation": av.rotation,
         "scale": av.scale,
@@ -123,6 +125,103 @@ fn decode_vertex_desc(desc: u64) -> Value {
         "skinned": (attrs & 0x40) != 0,
         "eyeData": (attrs & 0x100) != 0,
         "fullPrecision": (attrs & 0x400) != 0,
+    })
+}
+
+/// `names[value]`, or the number itself when it is not a known value.
+fn label(names: &[&str], value: u32) -> Value {
+    match names.get(value as usize) {
+        Some(name) => json!(name),
+        None => json!(value),
+    }
+}
+
+const TEXTURE_OPERATIONS: [&str; 5] = [
+    "translateU",
+    "translateV",
+    "rotate",
+    "scaleU",
+    "scaleV",
+];
+const KEY_INTERPOLATIONS: [&str; 6] = ["none", "linear", "quadratic", "tbc", "xyzRotation", "constant"];
+const MOTION_SYSTEMS: [&str; 10] = [
+    "invalid",
+    "dynamic",
+    "sphereInertia",
+    "sphereStabilized",
+    "boxInertia",
+    "boxStabilized",
+    "keyframed",
+    "fixed",
+    "thinBox",
+    "character",
+];
+
+fn texture_map_fields(map: &TextureMap) -> Value {
+    json!({
+        "slot": map.slot,
+        "sourceRef": map.source,
+        "flags": map.flags,
+        "transform": map.transform.as_ref().map(|t| json!({
+            "translation": t.translation,
+            "scale": t.scale,
+            "rotation": t.rotation,
+            "method": t.method,
+            "center": t.center,
+        })),
+    })
+}
+
+fn key_group_fields(group: &KeyGroup) -> Value {
+    let keys: Vec<Value> = group
+        .keys
+        .iter()
+        .map(|key| {
+            let mut fields = json!({ "time": key.time, "value": key.value });
+            if let Some([forward, backward]) = key.tangents {
+                fields["forward"] = json!(forward);
+                fields["backward"] = json!(backward);
+            }
+            if let Some(tbc) = key.tbc {
+                fields["tensionBiasContinuity"] = json!(tbc);
+            }
+            fields
+        })
+        .collect();
+    json!({
+        "interpolation": label(&KEY_INTERPOLATIONS, group.interpolation),
+        "numKeys": keys.len(),
+        "keys": keys,
+    })
+}
+
+fn rigid_body_fields(body: &RigidBody) -> Value {
+    json!({
+        "shapeRef": body.shape,
+        "layer": body.layer,
+        "filterFlags": body.filter_flags,
+        "group": body.group,
+        "collisionResponse": body.collision_response,
+        "translation": body.translation,
+        "rotation": body.rotation,
+        "linearVelocity": body.linear_velocity,
+        "angularVelocity": body.angular_velocity,
+        "inertia": body.inertia,
+        "center": body.center,
+        "mass": body.mass,
+        "linearDamping": body.linear_damping,
+        "angularDamping": body.angular_damping,
+        "friction": body.friction,
+        "restitution": body.restitution,
+        "maxLinearVelocity": body.max_linear_velocity,
+        "maxAngularVelocity": body.max_angular_velocity,
+        "penetrationDepth": body.penetration_depth,
+        "motionSystem": label(&MOTION_SYSTEMS, body.motion_system.into()),
+        "deactivator": body.deactivator,
+        "solverDeactivation": body.solver_deactivation,
+        "quality": body.quality,
+        "constraintRefs": body.constraints,
+        "bodyFlags": body.body_flags,
     })
 }
 
@@ -166,47 +265,60 @@ fn block_details(block: &Block) -> (Option<&str>, Value, Vec<i32>) {
                 refs,
             )
         }
-        Block::TriStrips {
+        Block::TriGeometry {
             av,
             data,
             skin,
             shader,
             alpha,
+            segments,
         } => {
             let mut refs = av_children(av);
             push_refs(&mut refs, &[*data, *skin, *shader, *alpha]);
-            (
-                Some(av.name()),
-                merge(
-                    av_fields(av),
+            let mut fields = merge(
+                av_fields(av),
+                json!({
+                    "dataRef": data,
+                    "skinRef": skin,
+                    "shaderRef": shader,
+                    "alphaRef": alpha,
+                }),
+            );
+            if !segments.is_empty() {
+                let segments = segments.iter().map(|s| {
                     json!({
-                        "dataRef": data,
-                        "skinRef": skin,
-                        "shaderRef": shader,
-                        "alphaRef": alpha,
-                    }),
-                ),
-                refs,
-            )
+                        "flags": s.flags,
+                        "startIndex": s.start_index,
+                        "numTriangles": s.num_triangles,
+                    })
+                });
+                fields["segments"] = segments.collect();
+            }
+            (Some(av.name()), fields, refs)
         }
-        Block::TriStripsData {
+        Block::TriGeometryData {
             keep_flags,
             compress_flags,
             vertices,
             normals,
             vertex_colors,
             uv_sets,
-            strips,
+            indices,
         } => {
-            let fields = json!({
+            let mut fields = json!({
                 "keepFlags": keep_flags.bits(),
                 "compressFlags": compress_flags,
                 "numVertices": vertices.len(),
                 "numNormals": normals.len(),
                 "numVertexColors": vertex_colors.len(),
                 "numUvSets": uv_sets.len(),
-                "numStrips": strips.len(),
             });
+            match indices {
+                TriIndices::Strips(strips) => fields["numStrips"] = json!(strips.len()),
+                TriIndices::Triangles(triangles) => {
+                    fields["numTriangles"] = json!(triangles.len());
+                }
+            }
             (None, fields, Vec::new())
         }
         Block::Geometry {
@@ -251,19 +363,40 @@ fn block_details(block: &Block) -> (Option<&str>, Value, Vec<i32>) {
                 refs,
             )
         }
-        Block::Shader { net, texture_set } => {
+        Block::Shader {
+            net,
+            texture_set,
+            flags,
+            clamp_mode,
+            effect,
+        } => {
             let mut refs = net_children(net);
             push_refs(&mut refs, &[*texture_set]);
-            (
-                Some(net.name.as_str()),
-                json!({
-                    "name": net.name,
-                    "textureSetRef": texture_set,
-                    "controllerRef": net.controller,
-                    "extraDataRefs": net.extra_data,
-                }),
-                refs,
-            )
+            let mut fields = json!({
+                "name": net.name,
+                "textureSetRef": texture_set,
+                "controllerRef": net.controller,
+                "extraDataRefs": net.extra_data,
+            });
+            if let Some([flags1, flags2]) = flags {
+                fields["shaderFlags1"] = json!(flags1);
+                fields["shaderFlags2"] = json!(flags2);
+            }
+            if let Some(clamp_mode) = clamp_mode {
+                fields["textureClampMode"] = json!(clamp_mode);
+            }
+            if let Some(effect) = effect {
+                fields["texture"] = json!(effect.texture);
+                if let Some(falloff) = effect.falloff {
+                    fields["falloff"] = json!({
+                        "start": falloff.start,
+                        "stop": falloff.stop,
+                        "startOpacity": falloff.start_opacity,
+                        "stopOpacity": falloff.stop_opacity,
+                    });
+                }
+            }
+            (Some(net.name.as_str()), fields, refs)
         }
         Block::TextureSet { textures } => (None, json!({ "textures": textures }), Vec::new()),
         Block::Alpha {
@@ -288,6 +421,124 @@ fn block_details(block: &Block) -> (Option<&str>, Value, Vec<i32>) {
         Block::IntExtra { name, value } => (
             Some(name.as_str()),
             json!({ "name": name, "value": value }),
+            Vec::new(),
+        ),
+        Block::Material(material) => {
+            let mut fields = json!({
+                "name": material.net.name,
+                "specularColor": material.specular,
+                "emissiveColor": material.emissive,
+                "emissiveMult": material.emissive_mult,
+                "glossiness": material.glossiness,
+                "alpha": material.alpha,
+            });
+            if let Some([ambient, diffuse]) = material.ambient_diffuse {
+                fields["ambientColor"] = json!(ambient);
+                fields["diffuseColor"] = json!(diffuse);
+            }
+            (
+                Some(material.net.name.as_str()),
+                fields,
+                net_children(&material.net),
+            )
+        }
+        Block::Texturing(texturing) => {
+            let mut refs = net_children(&texturing.net);
+            for map in &texturing.textures {
+                push_refs(&mut refs, &[map.source]);
+            }
+            let textures: Vec<Value> = texturing.textures.iter().map(texture_map_fields).collect();
+            (
+                Some(texturing.net.name.as_str()),
+                json!({
+                    "name": texturing.net.name,
+                    "flags": texturing.flags,
+                    "controllerRef": texturing.net.controller,
+                    "textures": textures,
+                }),
+                refs,
+            )
+        }
+        Block::SourceTexture(texture) => {
+            let mut refs = net_children(&texture.net);
+            push_refs(&mut refs, &[texture.pixel_data]);
+            (
+                Some(texture.file_name.as_str()),
+                json!({
+                    "name": texture.net.name,
+                    "external": texture.external,
+                    "fileName": texture.file_name,
+                    "pixelDataRef": texture.pixel_data,
+                    "pixelLayout": texture.pixel_layout,
+                    "useMipmaps": texture.use_mipmaps,
+                    "alphaFormat": texture.alpha_format,
+                    "isStatic": texture.is_static,
+                }),
+                refs,
+            )
+        }
+        Block::Controller(controller) => {
+            let mut refs = Vec::new();
+            push_refs(&mut refs, &[controller.interpolator, controller.next]);
+            let mut fields = json!({
+                "nextControllerRef": controller.next,
+                "flags": controller.flags,
+                "active": (controller.flags & 0x8) != 0,
+                "frequency": controller.frequency,
+                "phase": controller.phase,
+                "startTime": controller.start_time,
+                "stopTime": controller.stop_time,
+                "targetRef": controller.target,
+                "interpolatorRef": controller.interpolator,
+            });
+            if let Some(target) = &controller.texture_transform {
+                fields["shaderMap"] = json!(target.shader_map);
+                fields["textureSlot"] = label(&TEXTURE_SLOTS, target.slot);
+                fields["operation"] = label(&TEXTURE_OPERATIONS, target.operation);
+            }
+            (None, fields, refs)
+        }
+        Block::Interpolator { value, data } => {
+            let mut refs = Vec::new();
+            push_refs(&mut refs, &[*data]);
+            let value = match value {
+                // 2 means "no value": only the keys apply.
+                InterpolatorValue::Bool(value @ 0..=1) => json!(*value != 0),
+                InterpolatorValue::Bool(value) => json!(value),
+                InterpolatorValue::Float(value) => json!(value),
+            };
+            (None, json!({ "value": value, "dataRef": data }), refs)
+        }
+        Block::Keys(group) => (None, key_group_fields(group), Vec::new()),
+        Block::Collision(collision) => {
+            let mut refs = Vec::new();
+            push_refs(&mut refs, &[collision.body]);
+            (
+                None,
+                json!({
+                    "targetRef": collision.target,
+                    "flags": collision.flags,
+                    "bodyRef": collision.body,
+                }),
+                refs,
+            )
+        }
+        Block::RigidBody(body) => {
+            let mut refs = Vec::new();
+            push_refs(&mut refs, &[body.shape]);
+            push_refs(&mut refs, &body.constraints);
+            (None, rigid_body_fields(body), refs)
+        }
+        Block::ConvexVertices(shape) => (
+            None,
+            json!({
+                "material": shape.material,
+                "radius": shape.radius,
+                "numVertices": shape.vertices.len(),
+                "vertices": shape.vertices,
+                "numPlanes": shape.planes.len(),
+                "planes": shape.planes,
+            }),
             Vec::new(),
         ),
         Block::Unknown => (None, json!({ "skipped": true }), Vec::new()),

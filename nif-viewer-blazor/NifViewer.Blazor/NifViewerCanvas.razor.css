@@ -1,0 +1,38 @@
+.nif-viewer {
+    min-height: 0;
+}
+
+/* The viewer replaces the canvas's inline style once it runs. */
+.nif-viewer > canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+.nif-viewer-status {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 1rem;
+    text-align: center;
+    font-family: system-ui, sans-serif;
+    font-size: 0.9rem;
+    color: #d4d4d4;
+    background: #1e1e1e;
+}
+
+.nif-viewer-status progress {
+    width: min(16rem, 80%);
+    accent-color: #007fd4;
+}
+
+.nif-viewer-status-detail {
+    min-height: 1.2em;
+    font-size: 0.8rem;
+    font-variant-numeric: tabular-nums;
+    color: #a0a0a0;
+}

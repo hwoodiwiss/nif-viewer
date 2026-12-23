@@ -53,22 +53,88 @@ await _viewer.SetCameraSpeedAsync(2.0f);
 await _viewer.SetLightAsync(new NifLightSettings { Intensity = 8f, Ambient = 0.25f, AutoOrbit = true });
 ```
 
-Or drop in the ready-made control bar (camera speed, light colour,
-azimuth/elevation, intensity, ambient, auto-orbit — defaults match the
-renderer's):
+Or show the viewer's own controls; see [On-screen controls](#on-screen-controls).
 
-```razor
-<NifViewerCanvas @ref="_viewer" />
-<NifViewerControls Viewer="_viewer" />
+## Mouse and keyboard
+
+Click the canvas to give it keyboard focus.
+
+| Action | Mouse | Keyboard |
+|---|---|---|
+| Rotate the model | Left drag | I/J/K/L |
+| Move the model | Shift + left drag, or middle drag | Shift + I/J/K/L |
+| Look around | Right drag | Arrow keys |
+| Move the camera | Wheel (forward/back) | WASD, E/Space up, Q/Ctrl down |
+| Move faster / slower | | Hold Shift / C |
+| Halve / double the speed | | `[` / `]` |
+| Switch between Fly and Orbit | | O |
+| Frame the model | | F |
+| Reset the camera and model | | Home |
+| Show / hide the light box | Control panel | B |
+| Show / hide the control panel | | U |
+| Screenshot | | Backspace |
+
+In Fly mode (the default) the camera moves freely; in Orbit mode it turns
+around the point it is looking at. Keys refer to positions on a US keyboard.
+
+### Controller
+
+Connect a standard controller; browsers report it once a button is pressed.
+
+| Input | Action |
+|---|---|
+| Left stick | Move the camera |
+| Right stick | Look around |
+| Left / right trigger | Move down / up |
+| Hold a shoulder button + right stick | Rotate the model |
+| A (Xbox) / Cross | Frame the model |
+| B / Circle | Reset the camera and model |
+| X / Square | Show / hide the light box |
+| Y / Triangle | Switch between Fly and Orbit |
+
+The control panel needs a mouse or keyboard.
+
+## On-screen controls
+
+The viewer can draw its own control panel on the canvas, for speed, light and
+the light box. Leave "Single render pass" on, except to test for a rendering
+fault that some GPUs have without it. The panel is hidden by default:
+
+```csharp
+await _viewer.SetControlsVisibleAsync(true);
+await _viewer.SetLightboxAsync(true); // also available without the panel
 ```
 
-Moving the azimuth or elevation slider turns auto-orbit off, matching the
-standalone webapp's behaviour.
+Moving the azimuth or elevation slider turns auto-orbit off.
+
+## Download and loading status
+
+The viewer (about 26 MB, or 6 MB with Brotli) is not part of the app's initial
+download. It is fetched when the first `NifViewerCanvas` appears or
+`NifViewerInterop` is first used, and shared by later uses.
+
+Until the viewer has started, `NifViewerCanvas` shows a progress bar. The bar fills
+only if the server sends the file uncompressed; for compressed downloads browsers
+cannot tell the full size, so it shows just the amount received.
+Turn it off with `ShowLoadingStatus="false"`, or supply your own:
+
+```razor
+<NifViewerCanvas>
+    <LoadingContent Context="progress">
+        @(progress.IsComplete ? "Starting" : $"{progress.BytesReceived / 1e6:0.0} MB")
+    </LoadingContent>
+</NifViewerCanvas>
+```
+
+The default styling needs the app's `{AssemblyName}.styles.css`, which Blazor
+templates link by default. To download ahead of time, call
+`NifViewerInterop.InitializeAsync()`; it also accepts an
+`IProgress<NifViewerDownloadProgress>`.
 
 ## Readiness and load status
 
-`AttachAsync` completes once the GPU device, shaders and pipelines are ready,
-and throws if WebGPU or the shader assets are unavailable. `NifViewerCanvas`
+`AttachAsync` completes once the GPU device is ready,
+and throws if WebGPU is unavailable. `NifViewerCanvas`
 calls it on first render and reports failures without throwing:
 
 ```razor
@@ -131,10 +197,6 @@ still appear with their type and size (`fields: { "skipped": true }`).
 
 ## Asset serving note
 
-The renderer loads its shader package (`shaders/manifest.json`) and the NIF
-material package (`materials/nif/manifest.json`) and the WGSL files they list
-from `_content/NifViewer.Blazor/`, using URLs derived from the interop
-module's own location. No host configuration or global `fetch` patching is
-needed, and the host's own `shaders/`, `materials/` or `resources/` paths are
-not affected. Each manifest declares a shader ABI version; a mismatched or
-missing manifest makes `AttachAsync` throw with the offending URL.
+The wasm module is loaded from `_content/NifViewer.Blazor/`, relative to the
+interop module's own location. Shaders are embedded in it, so no other assets,
+host configuration or `fetch` patching are needed.

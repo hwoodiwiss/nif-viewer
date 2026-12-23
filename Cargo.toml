@@ -1,11 +1,22 @@
 [workspace]
 resolver = "2"
 members = [
-    "scene-types",
-    "scene-renderer",
-    "scene-viewer",
     "nif-scene",
+    "nif-viewer-bevy",
     "nif-viewer-lib",
     "nif-viewer-app",
 ]
-default-members = ["scene-types", "scene-renderer", "scene-viewer", "nif-scene", "nif-viewer-lib", "nif-viewer-app"]
+default-members = ["nif-scene", "nif-viewer-bevy", "nif-viewer-lib", "nif-viewer-app"]
+
+# Bevy dominates the size of the browser download, so optimise for size except
+# where models are parsed and textures decoded.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+
+[profile.release.package.nif-scene]
+opt-level = 3
+
+[profile.release.package.bcdec_rs]
+opt-level = 3

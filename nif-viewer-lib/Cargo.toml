@@ -8,10 +8,7 @@ edition = "2018"
 
 [dependencies]
 nif-scene = { path = "../nif-scene", version = "0.1.0" }
-scene-types = { path = "../scene-types", version = "0.1.0" }
-scene-renderer = { path = "../scene-renderer", version = "0.1.0" }
-scene-viewer = { path = "../scene-viewer", version = "0.1.0" }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+nif-viewer-bevy = { path = "../nif-viewer-bevy", version = "0.1.0" }
 log = "0.4"
 futures = "0.3"
 anyhow = "1.0"
@@ -22,15 +19,11 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4.64"
 js-sys = "0.3.74"
 web-sys = { version = "0.3.72", features = [
-	"Blob",
-	"BlobPropertyBag",
 	"Document",
 	"Element",
-	"HtmlAnchorElement",
 	"HtmlCanvasElement",
 	"HtmlElement",
 	"Node",
-	"Url",
 	"Window",
 ] }
 console_error_panic_hook = "0.1.6"

@@ -3,27 +3,74 @@
 
 import initWasm, * as wasm from "./nif_viewer_lib.js";
 
-let initialized = false;
+const wasmUrl = new URL("./nif_viewer_lib_bg.wasm", import.meta.url);
+const REPORT_INTERVAL_MS = 100;
 
-// Renderer shaders and the NIF material package ship beside this module as
-// static web assets under _content/NifViewer.Blazor/{shaders,materials/nif}/.
-// They are located from this module's URL, so no global fetch redirection is
-// needed.
-const shaderBaseUrl = new URL("./shaders/", import.meta.url).href;
-const materialBaseUrl = new URL("./materials/nif/", import.meta.url).href;
+let initializing = null;
+// { received, total }; total is null when the server does not tell.
+let progress = { received: 0, total: null };
+const progressRefs = new Set();
 
-export async function init() {
-  if (!initialized) {
-    await initWasm();
-    initialized = true;
+// Downloads and starts the wasm module on first use; later and simultaneous
+// calls share that download. progressRef is an optional .NET object to notify.
+export async function init(progressRef) {
+  if (progressRef) {
+    progressRefs.add(progressRef);
+    if (initializing) report(progressRef);
+  }
+  try {
+    initializing ??= download().catch((e) => {
+      initializing = null; // allow a retry
+      throw e;
+    });
+    await initializing;
+  } finally {
+    progressRefs.delete(progressRef);
   }
 }
 
-// Resolves once the GPU device, shaders and pipelines are ready; rejects
+async function download() {
+  progress = { received: 0, total: null };
+  const response = await fetch(wasmUrl);
+  if (response.ok && response.body) {
+    // Content-Length is the compressed size, but the stream is decompressed.
+    const length = Number(response.headers.get("Content-Length"));
+    if (length > 0 && !response.headers.get("Content-Encoding")) {
+      progress.total = length;
+    }
+    // Count a copy so the browser can still compile the original as it arrives.
+    trackProgress(response.clone()).catch(() => {});
+  }
+  await initWasm({ module_or_path: response });
+}
+
+async function trackProgress(response) {
+  const reader = response.body.getReader();
+  let reported = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    progress.received += value.length;
+    if (performance.now() - reported >= REPORT_INTERVAL_MS) {
+      reported = performance.now();
+      progressRefs.forEach(report);
+    }
+  }
+  progress.total = progress.received;
+  progressRefs.forEach(report);
+}
+
+function report(progressRef) {
+  progressRef
+    .invokeMethodAsync("Report", progress.received, progress.total)
+    .catch(() => {}); // the component may be gone
+}
+
+// Resolves once the GPU device is ready; rejects
 // with the initialisation error otherwise.
 export async function attach(canvasId) {
   await init();
-  await wasm.attach(canvasId, shaderBaseUrl, materialBaseUrl);
+  await wasm.attach(canvasId);
 }
 
 // { state, error, load: { ticket, name, state, error, diagnostics } }
@@ -35,6 +82,17 @@ export async function getStatus() {
 export async function setCameraSpeed(speed) {
   await init();
   wasm.set_camera_speed(speed);
+}
+
+// Control panel drawn on the canvas; hidden unless enabled.
+export async function setControlsVisible(visible) {
+  await init();
+  wasm.set_controls_visible(visible);
+}
+
+export async function setLightbox(shown) {
+  await init();
+  wasm.set_lightbox(shown);
 }
 
 export async function setLight(r, g, b, x, y, z, intensity, ambient, autoOrbit) {
