@@ -1,7 +1,7 @@
 // Portable WebGPU smoke test using a generated NIF (no game assets).
 // Serves dist/ under a nested URL, waits for viewer readiness, loads a
 // red-textured quad through load_nif, waits for the "rendered" milestone and
-// samples the presented canvas.
+// samples the presented canvas, then checks mouse and keyboard control.
 // Usage: node scripts/webgpu-smoke.mjs <browser.exe>
 import http from "node:http";
 import fs from "node:fs";
@@ -111,8 +111,7 @@ try {
 
   await new Promise((r) => setTimeout(r, 500));
   const canvas = await page.$("#nif-canvas");
-  const png = await canvas.screenshot({ encoding: "base64" });
-  const sample = await page.evaluate(async (png) => {
+  const capture = async () => page.evaluate(async (png) => {
     const img = new Image();
     img.src = `data:image/png;base64,${png}`;
     await img.decode();
@@ -120,13 +119,89 @@ try {
     const ctx = c.getContext("2d");
     ctx.drawImage(img, 0, 0);
     const px = (x, y) => Array.from(ctx.getImageData(x, y, 1, 1).data);
-    return { size: [img.width, img.height], centre: px(img.width >> 1, img.height >> 1), corner: px(2, 2) };
-  }, png);
+    const all = ctx.getImageData(0, 0, img.width, img.height).data;
+    let covered = 0;
+    let sumX = 0;
+    for (let i = 0; i < all.length; i += 4) {
+      if (all[i] > 20) {
+        covered++;
+        sumX += (i / 4) % img.width;
+      }
+    }
+    return {
+      size: [img.width, img.height],
+      centre: px(img.width >> 1, img.height >> 1),
+      corner: px(2, 2),
+      covered,
+      meanX: sumX / covered,
+    };
+  }, await canvas.screenshot({ encoding: "base64" }));
+  const sample = await capture();
   console.log("canvas:", JSON.stringify(sample));
   const [r, g, b] = sample.centre;
   if (!(r > g + 40 && r > b + 40)) throw new Error("textured quad not visible at canvas centre");
   if (sample.corner.slice(0, 3).some((v) => v > 10)) throw new Error("background is not clear");
-  console.log("PASS: WebGPU canvas shows the generated textured quad");
+
+  const box = await canvas.boundingBox();
+  const [cx, cy] = [box.x + box.width / 2, box.y + box.height / 2];
+  const settle = () => new Promise((r) => setTimeout(r, 300));
+  const drag = async (button, dx, dy) => {
+    await page.mouse.move(cx, cy);
+    await settle();
+    await page.mouse.down({ button });
+    await settle();
+    await page.mouse.move(cx + dx, cy + dy, { steps: 10 });
+    await settle();
+    await page.mouse.up({ button });
+    await settle();
+    return capture();
+  };
+  const press = async (key, delay = 100) => {
+    await page.keyboard.press(key, { delay });
+    await settle();
+    return capture();
+  };
+  const check = (name, ok, shot) => {
+    console.log(`${name}:`, JSON.stringify(shot));
+    if (!ok) throw new Error(`${name} did not work`);
+  };
+  const near = (a, b, tolerance) => Math.abs(a - b) <= tolerance;
+  const reset = async (after) => {
+    const shot = await press("Home");
+    check(`reset after ${after}`, shot.covered === sample.covered, shot);
+  };
+
+  // The quad is tilted, so its nearer half shifts a little more than the cursor.
+  let shot = await drag("left", 100, 0);
+  check("left drag rotates the model", !near(shot.covered, sample.covered, 200), shot);
+  await reset("rotating");
+  await page.keyboard.down("Shift");
+  shot = await drag("left", 150, 0);
+  await page.keyboard.up("Shift");
+  check("shift+drag moves the model with the cursor", near(shot.meanX, sample.meanX + 150, 20), shot);
+  await reset("moving");
+  shot = await drag("middle", -150, 0);
+  check("middle drag moves the model with the cursor", near(shot.meanX, sample.meanX - 150, 20), shot);
+  await reset("middle drag");
+  shot = await drag("right", 80, 0);
+  check("right drag looks around", shot.meanX < sample.meanX - 50, shot);
+  await reset("looking");
+  await page.mouse.move(cx, cy);
+  await page.mouse.wheel({ deltaY: -200 });
+  await settle();
+  shot = await capture();
+  check("wheel moves closer", shot.covered > sample.covered * 1.05, shot);
+  await reset("wheel");
+  shot = await press("w", 400);
+  check("W moves closer", shot.covered > sample.covered * 1.05, shot);
+  await reset("W");
+  shot = await press("l", 400);
+  check("L rotates the model", !near(shot.covered, sample.covered, 200), shot);
+  await reset("L");
+  await press("o");
+  shot = await drag("right", 150, 0);
+  check("orbit keeps the model centred", near(shot.meanX, sample.meanX, 60) && shot.covered !== sample.covered, shot);
+  console.log("PASS: WebGPU canvas shows the generated quad and responds to mouse and keyboard");
 } catch (e) {
   failed = true;
   console.error(`FAIL: ${e.message}`);

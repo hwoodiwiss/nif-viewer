@@ -9,7 +9,7 @@ browser):
 | Crate | Owns |
 |---|---|
 | `nif-scene` | NIF/`.mesh`/`.mat` parsing (`nif`), staged dependency sessions (`load_session`), DDS decoding and ORM packing (`textures`), NIF → `NifModel` conversion (`nif_scene::nif_to_scene`: Bevy `Mesh`/`Image` assets plus `NifModel::spawn`), `BethesdaMaterial` and its shader (`materials`), and native data-folder resolution (`disk`). No window or browser code. |
-| `nif-viewer-bevy` | `ViewerPlugin`: camera, keyboard navigation, light, load status and capture, controlled through a `ViewerHandle` command/status queue. `viewer_app` builds a windowed app, `headless::HeadlessViewer` renders offscreen. |
+| `nif-viewer-bevy` | `ViewerPlugin`: camera, mouse and keyboard navigation, light, load status and capture, controlled through a `ViewerHandle` command/status queue. `viewer_app` builds a windowed app, `headless::HeadlessViewer` renders offscreen. |
 | `nif-viewer-lib` | Entry points only: native `run()` and the wasm-bindgen exports. Re-exports `nif` for compatibility. |
 | `nif-viewer-app` | Native executable (initialises logging, calls `nif_viewer_lib::run`). |
 
@@ -56,7 +56,7 @@ Native environment variables:
 |---|---|
 | `NIF_PATH` | NIF file to load at startup (CLI arg takes precedence) |
 | `NIF_CAPTURE=<frame#>` | Capture that frame, or the first later one showing the model, to `screenshot_NNNN_frame_output.png` in the working directory; useful for scripted rendering checks |
-| `NIF_CAM_SPEED=<f32>` | Camera navigation speed; overrides the automatic scale-aware default (`bounding radius / 50`) applied when a model loads |
+| `NIF_CAM_SPEED=<f32>` | Camera navigation speed, in units per 1/60 second; overrides the automatic scale-aware default (`bounding radius / 50`) applied when a model loads |
 | `NIF_LIGHT_COLOR="r,g,b"` | Directional light colour as 0-1 floats (e.g. `"1,0.2,0.2"`) |
 | `NIF_LIGHT_DIR="x,y,z"` | Direction the light travels (normalized internally); setting this disables the slow auto-orbit |
 | `NIF_LIGHT_INTENSITY=<f32>` | Light intensity (default 8.0) |
@@ -65,6 +65,26 @@ Native environment variables:
 
 `Backspace` captures the next frame interactively at any time. `[` / `]` halve /
 double the camera speed at runtime (the new value is logged).
+
+### Controls
+
+These work in the native viewer and, after clicking the canvas, in the browser.
+
+| Action | Mouse | Keyboard |
+|---|---|---|
+| Rotate the model | Left drag | I/J/K/L |
+| Move the model | Shift + left drag, or middle drag | Shift + I/J/K/L |
+| Look around | Right drag | Arrow keys |
+| Move the camera | Wheel (forward/back) | WASD, E/Space up, Q/Ctrl down |
+| Move faster / slower | | Hold Shift / C |
+| Halve / double the speed | | `[` / `]` |
+| Switch between Fly and Orbit | | O |
+| Frame the model | | F |
+| Reset the camera and model | | Home |
+| Screenshot | | Backspace |
+
+In Fly mode (the default) the camera moves freely; in Orbit mode it turns
+around the point it is looking at. Keys refer to positions on a US keyboard.
 
 ### Rendering
 

@@ -22,6 +22,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "bevy_window",
     "bevy_winit",
     "keyboard",
+    "mouse",
     "png",
 ] }
 # The wgpu Bevy uses, to check for an adapter before Bevy requires one. 30.0.0

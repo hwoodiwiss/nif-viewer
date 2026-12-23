@@ -1,5 +1,19 @@
 # NifViewer.Blazor changelog
 
+## 0.1.0-preview.11
+
+No C#, JavaScript or WASM API changes.
+
+- Added mouse control: drag to rotate or move the model, right drag to look
+  around, wheel to move closer. While the cursor is over the canvas the wheel no
+  longer scrolls the page.
+- Added keys for moving the model, looking around, faster and slower movement,
+  Fly and Orbit modes, framing and reset. See the README for the full list.
+- **Behaviour:** WASD now flies the camera; previously A/D circled the model. Press
+  O for Orbit mode. Keys are physical positions, so WASD works on any layout.
+- **Behaviour:** movement no longer depends on the frame rate. Camera speed values
+  keep their meaning at 60 frames per second.
+
 ## 0.1.0-preview.10
 
 No C# API changes. The custom wgpu renderer is replaced by

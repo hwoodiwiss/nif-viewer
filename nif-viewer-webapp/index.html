@@ -35,6 +35,11 @@
         font-size: 0.85rem;
         color: #9a9;
       }
+      #controls-help {
+        margin: 0.4rem 0;
+        font-size: 0.82rem;
+        color: #999;
+      }
       #nif-canvas {
         width: 100%;
         aspect-ratio: 16/9;
@@ -131,6 +136,11 @@
       </label>
     </div>
     <canvas id="nif-canvas"></canvas>
+    <p id="controls-help">
+      Drag: rotate model &bull; Shift+drag: move model &bull; Right drag: look
+      &bull; Wheel/WASD/E/Q: move camera &bull; O: Fly/Orbit &bull; F: frame
+      &bull; Home: reset
+    </p>
     <div id="structure-panel"></div>
     <script src="./bootstrap.js"></script>
   </body>

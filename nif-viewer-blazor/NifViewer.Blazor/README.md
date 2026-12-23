@@ -65,6 +65,26 @@ renderer's):
 Moving the azimuth or elevation slider turns auto-orbit off, matching the
 standalone webapp's behaviour.
 
+## Mouse and keyboard
+
+Click the canvas to give it keyboard focus.
+
+| Action | Mouse | Keyboard |
+|---|---|---|
+| Rotate the model | Left drag | I/J/K/L |
+| Move the model | Shift + left drag, or middle drag | Shift + I/J/K/L |
+| Look around | Right drag | Arrow keys |
+| Move the camera | Wheel (forward/back) | WASD, E/Space up, Q/Ctrl down |
+| Move faster / slower | | Hold Shift / C |
+| Halve / double the speed | | `[` / `]` |
+| Switch between Fly and Orbit | | O |
+| Frame the model | | F |
+| Reset the camera and model | | Home |
+| Screenshot | | Backspace |
+
+In Fly mode (the default) the camera moves freely; in Orbit mode it turns
+around the point it is looking at. Keys refer to positions on a US keyboard.
+
 ## Readiness and load status
 
 `AttachAsync` completes once the GPU device is ready,

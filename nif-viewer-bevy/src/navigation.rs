@@ -1,25 +1,54 @@
-//! Keyboard navigation for a camera that looks at a target point.
+//! Mouse and keyboard control of the camera and the displayed model.
+//!
+//! See the README for the bindings. Keys are physical positions, so WASD
+//! works on any layout.
 
-use bevy::input::keyboard::Key;
+use std::f32::consts::FRAC_PI_2;
+
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
+use bevy::window::WindowFocused;
 
-/// Turns the camera entity it is attached to around `target`. WASD
-/// orbits/dollies, Space/Ctrl move vertically, `[`/`]` halve/double the speed.
+/// Radians per logical pixel.
+const LOOK_SENSITIVITY: f32 = 0.003;
+const MODEL_SENSITIVITY: f32 = 0.01;
+/// Radians per second.
+const KEY_TURN_SPEED: f32 = 1.5;
+const BOOST: f32 = 4.0;
+const PRECISION: f32 = 0.2;
+const MAX_PITCH: f32 = FRAC_PI_2 - 0.01;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NavigationMode {
+    /// Move freely; looking turns the camera in place.
+    #[default]
+    Fly,
+    /// Looking turns the camera around [`NavigationCamera::target`].
+    Orbit,
+}
+
+/// Lets the user move the camera entity it is attached to.
 #[derive(Component, Debug, Clone)]
 pub struct NavigationCamera {
+    /// Point the camera looks at, and orbits in [`NavigationMode::Orbit`].
     pub target: Vec3,
+    pub mode: NavigationMode,
     speed: f32,
+    /// Eye and target restored by the Home key.
+    home: Option<(Vec3, Vec3)>,
 }
 
 impl NavigationCamera {
     pub fn new(target: Vec3, speed: f32) -> Self {
         Self {
             target,
+            mode: NavigationMode::default(),
             speed: speed.max(1e-6),
+            home: None,
         }
     }
 
-    /// World units per frame.
+    /// World units per 1/60 second.
     pub fn speed(&self) -> f32 {
         self.speed
     }
@@ -27,82 +56,253 @@ impl NavigationCamera {
     pub fn set_speed(&mut self, speed: f32) {
         self.speed = speed.max(1e-6);
     }
+
+    /// Fit the view and speed to a new model, and make this the home view.
+    pub(crate) fn show(&mut self, transform: &mut Transform, center: Vec3, radius: f32) {
+        let distance = radius * 2.5;
+        let eye = center + Vec3::new(0.0, distance * 0.35, distance);
+        self.look(transform, eye, center);
+        self.home = Some((eye, center));
+        self.set_speed(radius / 50.0);
+    }
+
+    fn look(&mut self, transform: &mut Transform, eye: Vec3, target: Vec3) {
+        self.target = target;
+        *transform = Transform::from_translation(eye).looking_at(target, Vec3::Y);
+    }
+}
+
+/// The displayed model: local-space bounding sphere of its root entity.
+#[derive(Component, Debug, Clone, Copy)]
+pub(crate) struct ModelBounds {
+    pub center: Vec3,
+    pub radius: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Movement {
-    forward: bool,
-    backward: bool,
-    left: bool,
-    right: bool,
-    up: bool,
-    down: bool,
+struct CameraInput {
+    /// Right, up, forward; each -1 to 1.
+    movement: Vec3,
+    /// Radians to turn right and up.
+    look: Vec2,
+    /// Notches towards the scene.
+    wheel: f32,
+    /// Speed multiplier.
+    factor: f32,
 }
 
-/// Camera transform and far plane that frame a bounding sphere from slightly
-/// above and in front (+Z).
-pub(crate) fn framing(center: Vec3, radius: f32) -> (Transform, f32) {
-    let distance = radius * 2.5;
-    let eye = center + Vec3::new(0.0, distance * 0.35, distance);
-    (
-        Transform::from_translation(eye).looking_at(center, Vec3::Y),
-        (distance * 10.0).max(1000.0),
-    )
-}
-
-fn step(mut eye: Vec3, target: Vec3, speed: f32, movement: Movement) -> Vec3 {
-    let forward = target - eye;
-    let direction = forward.normalize();
-    if movement.forward && forward.length() > speed {
-        eye += direction * speed;
-    }
-    if movement.backward {
-        eye -= direction * speed;
-    }
-
-    let right = direction.cross(Vec3::Y);
-    let forward = target - eye;
-    let distance = forward.length();
-    if movement.right {
-        eye = target - (forward + right * speed).normalize() * distance;
-    }
-    if movement.left {
-        eye = target - (forward - right * speed).normalize() * distance;
-    }
-    if movement.up {
-        eye += Vec3::Y * speed;
-    }
-    if movement.down {
-        eye -= Vec3::Y * speed;
-    }
-    eye
-}
-
-pub(crate) fn navigate(
-    keys: Res<ButtonInput<Key>>,
-    mut camera: Single<(&mut NavigationCamera, &mut Transform)>,
+fn step(
+    camera: &mut NavigationCamera,
+    transform: &mut Transform,
+    input: CameraInput,
+    radius: f32,
+    dt: f32,
 ) {
-    let character = |c: &str| Key::Character(c.into());
-    let (navigation, transform) = &mut *camera;
-    for (key, factor) in [("[", 0.5), ("]", 2.0)] {
-        if keys.just_pressed(character(key)) {
-            let speed = navigation.speed() * factor;
-            navigation.set_speed(speed);
-            log::info!("camera speed: {}", navigation.speed());
+    if input.movement == Vec3::ZERO && input.look == Vec2::ZERO && input.wheel == 0.0 {
+        return;
+    }
+    let mut distance = transform.translation.distance(camera.target).max(1e-5);
+    let (yaw, pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
+    let pitch = (pitch + input.look.y).clamp(-MAX_PITCH, MAX_PITCH);
+    transform.rotation = Quat::from_euler(EulerRot::YXZ, yaw - input.look.x, pitch, 0.0);
+    let (right, up, forward) = (*transform.right(), *transform.up(), *transform.forward());
+    let speed = camera.speed * 60.0;
+    match camera.mode {
+        NavigationMode::Fly => {
+            let direction =
+                right * input.movement.x + Vec3::Y * input.movement.y + forward * input.movement.z;
+            transform.translation += direction.clamp_length_max(1.0) * speed * input.factor * dt;
+            transform.translation += forward * input.wheel * speed * 0.1;
+            camera.target = transform.translation + forward * distance;
+        }
+        NavigationMode::Orbit => {
+            // Pan and zoom in proportion to the distance, so that they stay
+            // usable both close up and far away.
+            let rate = speed / (radius * 1.2) * input.factor * dt;
+            let pan = right * input.movement.x + up * input.movement.y;
+            camera.target += pan.clamp_length_max(1.0) * distance * rate;
+            distance *= (-input.movement.z * rate - input.wheel * 0.15).exp();
+            distance = distance.clamp(radius * 1e-3, radius * 1e4);
+            transform.translation = camera.target - forward * distance;
         }
     }
-    let movement = Movement {
-        forward: keys.pressed(character("w")),
-        backward: keys.pressed(character("s")),
-        left: keys.pressed(character("a")),
-        right: keys.pressed(character("d")),
-        up: keys.pressed(Key::Space),
-        down: keys.pressed(Key::Control),
+}
+
+/// `positive` minus `negative`, as 1, 0 or -1.
+fn axis(keys: &ButtonInput<KeyCode>, positive: &[KeyCode], negative: &[KeyCode]) -> f32 {
+    let pressed = |codes: &[KeyCode]| f32::from(u8::from(keys.any_pressed(codes.iter().copied())));
+    pressed(positive) - pressed(negative)
+}
+
+fn shift(keys: &ButtonInput<KeyCode>) -> bool {
+    keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
+}
+
+/// Logical pixels the cursor moved this frame, +Y down.
+fn cursor_delta(moved: &mut MessageReader<CursorMoved>) -> Vec2 {
+    moved.read().filter_map(|event| event.delta).sum()
+}
+
+/// The release of a button held while the window loses focus is never seen.
+pub(crate) fn release_buttons_on_focus_loss(
+    mut focus: MessageReader<WindowFocused>,
+    mut buttons: ResMut<ButtonInput<MouseButton>>,
+) {
+    if focus.read().any(|event| !event.focused) {
+        buttons.release_all();
+    }
+}
+
+pub(crate) fn navigate_camera(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    scroll: Res<AccumulatedMouseScroll>,
+    mut moved: MessageReader<CursorMoved>,
+    time: Res<Time>,
+    model: Option<Single<(&ModelBounds, &Transform), Without<NavigationCamera>>>,
+    mut camera: Single<(&mut NavigationCamera, &mut Transform, &mut Projection)>,
+) {
+    let (camera, transform, projection) = &mut *camera;
+    let (center, radius) = model.map_or((camera.target, 1.0), |model| {
+        let (bounds, transform) = *model;
+        (transform.transform_point(bounds.center), bounds.radius)
+    });
+
+    for (key, factor) in [(KeyCode::BracketLeft, 0.5), (KeyCode::BracketRight, 2.0)] {
+        if keys.just_pressed(key) {
+            let speed = camera.speed() * factor;
+            camera.set_speed(speed);
+            log::info!("camera speed: {}", camera.speed());
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyO) {
+        camera.mode = match camera.mode {
+            NavigationMode::Fly => NavigationMode::Orbit,
+            NavigationMode::Orbit => NavigationMode::Fly,
+        };
+        log::info!("camera mode: {:?}", camera.mode);
+    }
+    if keys.just_pressed(KeyCode::Home) {
+        if let Some((eye, target)) = camera.home {
+            camera.look(transform, eye, target);
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyF) {
+        if let Projection::Perspective(perspective) = &**projection {
+            let vertical = perspective.fov * 0.5;
+            let horizontal = (vertical.tan() * perspective.aspect_ratio.max(0.01)).atan();
+            let distance = radius * 1.15 / vertical.min(horizontal).sin();
+            transform.translation = center - *transform.forward() * distance;
+            camera.target = center;
+        }
+    }
+
+    let dt = time.delta_secs().min(0.05);
+    let mut look = Vec2::new(
+        axis(&keys, &[KeyCode::ArrowRight], &[KeyCode::ArrowLeft]),
+        axis(&keys, &[KeyCode::ArrowUp], &[KeyCode::ArrowDown]),
+    ) * KEY_TURN_SPEED
+        * dt;
+    let delta = cursor_delta(&mut moved);
+    if buttons.pressed(MouseButton::Right) {
+        look += Vec2::new(delta.x, -delta.y) * LOOK_SENSITIVITY;
+    }
+    let factor = if keys.pressed(KeyCode::KeyC) {
+        PRECISION
+    } else if shift(&keys) {
+        BOOST
+    } else {
+        1.0
     };
-    let target = navigation.target;
-    let eye = step(transform.translation, target, navigation.speed(), movement);
-    if eye != transform.translation {
-        **transform = Transform::from_translation(eye).looking_at(target, Vec3::Y);
+    let input = CameraInput {
+        movement: Vec3::new(
+            axis(&keys, &[KeyCode::KeyD], &[KeyCode::KeyA]),
+            axis(
+                &keys,
+                &[KeyCode::KeyE, KeyCode::Space],
+                &[KeyCode::KeyQ, KeyCode::ControlLeft, KeyCode::ControlRight],
+            ),
+            axis(&keys, &[KeyCode::KeyW], &[KeyCode::KeyS]),
+        ),
+        look,
+        wheel: match scroll.unit {
+            MouseScrollUnit::Line => scroll.delta.y,
+            MouseScrollUnit::Pixel => scroll.delta.y / 100.0,
+        }
+        .clamp(-20.0, 20.0),
+        factor,
+    };
+    step(camera, transform, input, radius, dt);
+
+    // Keep a model of any size visible from wherever the camera or model went.
+    if let Projection::Perspective(perspective) = &mut **projection {
+        perspective.near = (radius * 1e-3).min(0.1);
+        perspective.far = (transform.translation.distance(center) + radius * 4.0).max(1000.0);
+    }
+}
+
+/// Turn the model around its centre as if dragging its front surface.
+/// `angles` are radians to the right and down, as seen by the camera.
+fn rotate_model(model: &mut Transform, center: Vec3, camera: &Transform, angles: Vec2) {
+    let rotation = Quat::from_axis_angle(*camera.up(), angles.x)
+        * Quat::from_axis_angle(*camera.right(), angles.y);
+    let pivot = model.transform_point(center);
+    model.rotate_around(pivot, rotation);
+    model.rotation = model.rotation.normalize();
+}
+
+/// World units covered by one logical pixel at the depth of `point`.
+fn units_per_pixel(camera: &Transform, point: Vec3, fov: f32, viewport_height: f32) -> f32 {
+    let depth = (point - camera.translation).dot(*camera.forward()).max(0.0);
+    2.0 * depth * (fov * 0.5).tan() / viewport_height.max(1.0)
+}
+
+pub(crate) fn move_model(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut moved: MessageReader<CursorMoved>,
+    time: Res<Time>,
+    camera: Single<(&NavigationCamera, &Transform, &Projection, &Camera)>,
+    model: Option<Single<(&ModelBounds, &mut Transform), Without<NavigationCamera>>>,
+) {
+    let delta = cursor_delta(&mut moved);
+    let Some(mut model) = model else {
+        return;
+    };
+    let (bounds, model) = &mut *model;
+    let (navigation, view, projection, camera) = *camera;
+    if keys.just_pressed(KeyCode::Home) {
+        **model = Transform::default();
+    }
+
+    let mut turn = Vec2::ZERO;
+    let mut shift_by = Vec2::ZERO;
+    let shift = shift(&keys);
+    if buttons.pressed(MouseButton::Middle) || (buttons.pressed(MouseButton::Left) && shift) {
+        if let (Projection::Perspective(perspective), Some(viewport)) =
+            (projection, camera.logical_viewport_size())
+        {
+            let center = model.transform_point(bounds.center);
+            shift_by += delta * units_per_pixel(view, center, perspective.fov, viewport.y);
+        }
+    } else if buttons.pressed(MouseButton::Left) {
+        turn += delta * MODEL_SENSITIVITY;
+    }
+    let direction = Vec2::new(
+        axis(&keys, &[KeyCode::KeyL], &[KeyCode::KeyJ]),
+        axis(&keys, &[KeyCode::KeyK], &[KeyCode::KeyI]),
+    ) * time.delta_secs().min(0.05);
+    if shift {
+        shift_by += direction * navigation.speed() * 60.0;
+    } else {
+        turn += direction * KEY_TURN_SPEED;
+    }
+
+    if turn != Vec2::ZERO {
+        rotate_model(model, bounds.center, view, turn);
+    }
+    if shift_by != Vec2::ZERO {
+        model.translation += *view.right() * shift_by.x - *view.up() * shift_by.y;
     }
 }
 
@@ -110,32 +310,99 @@ pub(crate) fn navigate(
 mod tests {
     use super::*;
 
-    #[test]
-    fn orbiting_keeps_the_distance_and_dollying_stops_at_the_target() {
-        let eye = Vec3::new(0.0, 0.0, 10.0);
-        let right = Movement {
-            right: true,
-            ..Default::default()
-        };
-        let orbited = step(eye, Vec3::ZERO, 1.0, right);
-        assert!((orbited.length() - 10.0).abs() < 1e-4);
-        assert!(orbited.x < 0.0);
+    fn camera(mode: NavigationMode) -> (NavigationCamera, Transform) {
+        let mut camera = NavigationCamera::new(Vec3::ZERO, 1.0 / 60.0);
+        camera.mode = mode;
+        let transform = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
+        (camera, transform)
+    }
 
-        let forward = Movement {
-            forward: true,
+    fn input() -> CameraInput {
+        CameraInput {
+            factor: 1.0,
             ..Default::default()
-        };
-        assert_eq!(step(eye, Vec3::ZERO, 1.0, forward).z, 9.0);
-        assert_eq!(step(eye, Vec3::ZERO, 11.0, forward), eye);
+        }
     }
 
     #[test]
-    fn framing_looks_at_the_centre() {
+    fn flying_moves_at_the_set_speed_and_looking_turns_in_place() {
+        let (mut camera, mut transform) = camera(NavigationMode::Fly);
+        let forward = CameraInput {
+            movement: Vec3::Z,
+            ..input()
+        };
+        step(&mut camera, &mut transform, forward, 1.0, 0.5);
+        assert!(transform.translation.distance(Vec3::new(0.0, 0.0, 9.5)) < 1e-4);
+
+        let right = CameraInput {
+            look: Vec2::new(FRAC_PI_2, 0.0),
+            ..input()
+        };
+        let eye = transform.translation;
+        step(&mut camera, &mut transform, right, 1.0, 0.5);
+        assert_eq!(transform.translation, eye);
+        assert!(transform.forward().dot(Vec3::X) > 0.9999);
+    }
+
+    #[test]
+    fn orbiting_keeps_the_target_and_distance() {
+        let (mut camera, mut transform) = camera(NavigationMode::Orbit);
+        let look = CameraInput {
+            look: Vec2::new(1.0, -0.5),
+            ..input()
+        };
+        step(&mut camera, &mut transform, look, 1.0, 0.1);
+        assert_eq!(camera.target, Vec3::ZERO);
+        assert!((transform.translation.length() - 10.0).abs() < 1e-3);
+        assert!(transform.forward().dot(-transform.translation.normalize()) > 0.9999);
+
+        let zoom = CameraInput {
+            wheel: 1.0,
+            ..input()
+        };
+        step(&mut camera, &mut transform, zoom, 1.0, 0.1);
+        assert!(transform.translation.length() < 9.0);
+    }
+
+    #[test]
+    fn looking_up_stops_before_flipping_over() {
+        let (mut camera, mut transform) = camera(NavigationMode::Fly);
+        let up = CameraInput {
+            look: Vec2::new(0.0, 10.0),
+            ..input()
+        };
+        step(&mut camera, &mut transform, up, 1.0, 0.1);
+        assert!(transform.up().y > 0.0);
+        assert!(transform.forward().y > 0.99);
+    }
+
+    #[test]
+    fn a_new_model_is_framed_from_above_and_in_front() {
+        let (mut camera, mut transform) = camera(NavigationMode::Fly);
         let center = Vec3::new(1.0, 2.0, 3.0);
-        let (transform, far) = framing(center, 2.0);
+        camera.show(&mut transform, center, 2.0);
         assert_eq!(transform.translation, Vec3::new(1.0, 3.75, 8.0));
         let to_center = (center - transform.translation).normalize();
         assert!(transform.forward().dot(to_center) > 0.9999);
-        assert_eq!(far, 1000.0);
+    }
+
+    #[test]
+    fn the_model_turns_around_its_centre_with_the_drag() {
+        let (_, view) = camera(NavigationMode::Fly);
+        let center = Vec3::new(5.0, 0.0, 0.0);
+        let mut model = Transform::from_xyz(-5.0, 1.0, 0.0);
+        let front = center + Vec3::Z;
+        rotate_model(&mut model, center, &view, Vec2::new(0.5, 0.0));
+        assert!(model.transform_point(center).distance(Vec3::Y) < 1e-5);
+        assert!(model.transform_point(front).x > 0.4);
+        rotate_model(&mut model, center, &view, Vec2::new(-0.5, 0.5));
+        assert!(model.transform_point(front).y < 0.6);
+    }
+
+    #[test]
+    fn a_pixel_spans_the_view_height_divided_by_the_viewport() {
+        let (_, view) = camera(NavigationMode::Fly);
+        let units = units_per_pixel(&view, Vec3::ZERO, FRAC_PI_2, 100.0);
+        assert!((units - 0.2).abs() < 1e-5);
     }
 }

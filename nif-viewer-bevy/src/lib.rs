@@ -30,10 +30,11 @@ use nif_scene::{BethesdaMaterial, BethesdaMaterialPlugin, NifModel};
 pub use bevy;
 pub use handle::{LoadTicket, ViewerEvent, ViewerHandle, ViewerState};
 pub use light::LightSettings;
-pub use navigation::NavigationCamera;
+pub use navigation::{NavigationCamera, NavigationMode};
 
 use first_frame::{AwaitedModel, FirstFramePlugin};
 use handle::PendingScene;
+use navigation::ModelBounds;
 
 /// Save the next frame as `screenshot_NNNN_frame_output.png`: to the working
 /// directory natively, as a download in the browser. Backspace sends it too.
@@ -71,7 +72,9 @@ impl Plugin for ViewerPlugin {
                     (screenshot_key, save_screenshot).chain(),
                     apply_commands,
                     light::update_light,
-                    navigation::navigate,
+                    navigation::release_buttons_on_focus_loss,
+                    navigation::navigate_camera,
+                    navigation::move_model,
                 )
                     .chain(),
             );
@@ -185,7 +188,7 @@ fn apply_commands(
     handle: Res<ViewerHandle>,
     mut displayed: DisplayedModel,
     mut light: ResMut<LightSettings>,
-    mut camera: Single<(&mut NavigationCamera, &mut Transform, &mut Projection)>,
+    mut camera: Single<(&mut NavigationCamera, &mut Transform)>,
 ) {
     let queued = handle.take_commands();
     if let Some(PendingScene {
@@ -196,17 +199,13 @@ fn apply_commands(
     {
         match check_limits(&model, &displayed.device) {
             Ok(()) => {
+                let bounds = ModelBounds {
+                    center: model.bounds.center.into(),
+                    radius: model.bounding_radius(),
+                };
                 if frame_camera {
-                    let center = Vec3::from(model.bounds.center);
-                    let radius = model.bounding_radius();
-                    let (navigation, transform, projection) = &mut *camera;
-                    let (framed, far) = navigation::framing(center, radius);
-                    **transform = framed;
-                    navigation.target = center;
-                    navigation.set_speed(radius / 50.0);
-                    if let Projection::Perspective(perspective) = &mut **projection {
-                        perspective.far = far;
-                    }
+                    let (navigation, transform) = &mut *camera;
+                    navigation.show(transform, bounds.center, bounds.radius);
                 }
                 let spawned = model.spawn(
                     &mut commands,
@@ -214,6 +213,7 @@ fn apply_commands(
                     &mut displayed.images,
                     &mut displayed.materials,
                 );
+                commands.entity(spawned.root).insert(bounds);
                 *displayed.awaited = AwaitedModel::new(ticket, &spawned);
                 if let Some(previous) = displayed.root.replace(spawned.root) {
                     commands.entity(previous).despawn();
