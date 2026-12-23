@@ -67,8 +67,8 @@ standalone webapp's behaviour.
 
 ## Readiness and load status
 
-`AttachAsync` completes once the GPU device, shaders and pipelines are ready,
-and throws if WebGPU or the shader assets are unavailable. `NifViewerCanvas`
+`AttachAsync` completes once the GPU device is ready,
+and throws if WebGPU is unavailable. `NifViewerCanvas`
 calls it on first render and reports failures without throwing:
 
 ```razor
@@ -131,10 +131,6 @@ still appear with their type and size (`fields: { "skipped": true }`).
 
 ## Asset serving note
 
-The renderer loads its shader package (`shaders/manifest.json`) and the NIF
-material package (`materials/nif/manifest.json`) and the WGSL files they list
-from `_content/NifViewer.Blazor/`, using URLs derived from the interop
-module's own location. No host configuration or global `fetch` patching is
-needed, and the host's own `shaders/`, `materials/` or `resources/` paths are
-not affected. Each manifest declares a shader ABI version; a mismatched or
-missing manifest makes `AttachAsync` throw with the offending URL.
+The wasm module is loaded from `_content/NifViewer.Blazor/`, relative to the
+interop module's own location. Shaders are embedded in it, so no other assets,
+host configuration or `fetch` patching are needed.

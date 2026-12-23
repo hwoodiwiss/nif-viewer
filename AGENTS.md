@@ -2,30 +2,24 @@
 
 ## Layout
 
-This repository provides a Rust NIF parser and wgpu renderer, a native application,
+This repository provides a Rust NIF parser and Bevy-based viewer, a native application,
 a JavaScript web host, and a Blazor NuGet wrapper. See `README.md` for usage and
 `docs/nif-format-spec.md` for format notes. Read scoped `AGENTS.md` files before
 changing the library, its tests, or the Blazor package.
 
-- `scene-types`: renderer-neutral CPU scene descriptors, validation, mesh preparation.
-- `scene-renderer`: wgpu renderer, GPU resources/handles, material-type registration and
-  batching, capture, and its shader package (`scene-renderer/shaders`: prelude/material ABI,
-  compose, stock `basic` material; ABI version in `src/shaders.rs`).
-- `scene-viewer`: optional window/canvas host, navigation, `ViewerHandle` commands/status.
-- `nif-scene`: NIF parsing, dependency sessions, NIF → scene conversion, the `bethesda-pbr`
-  material type (`nif-scene/shaders`), native data-folder resolution. See its scoped
-  `AGENTS.md` and `tests/AGENTS.md`.
+- `nif-scene`: NIF parsing, dependency sessions, NIF → Bevy mesh/image/material conversion,
+  `BethesdaMaterial` and its embedded WESL shader, native data-folder resolution. See its
+  scoped `AGENTS.md` and `tests/AGENTS.md`.
+- `nif-viewer-bevy`: Bevy plugin with camera navigation, light, load status, capture,
+  `ViewerHandle` commands/status, and a headless viewer for tests.
 - `nif-viewer-lib`: entry points only (native `run`, WASM exports) orchestrating the crates above.
 - `nif-viewer-app`: native application host.
 - `nif-viewer-webapp`: JavaScript/web bundler host.
 - `nif-viewer-blazor/NifViewer.Blazor`: C#/Razor wrapper and packaged static web assets.
 
-Keep NIF/game knowledge out of `scene-*` crates, GPU/window/browser code out of
-`nif-scene`, and parsing/conversion logic out of `nif-viewer-lib`. Shading belongs to
-material types, not the core renderer: add new looks as registered material types.
-Changing the prelude's bind groups, vertex/instance layout, entry points or the material
-binding convention requires bumping `SHADER_ABI_VERSION` and every `manifest.json`
-together. Record NuGet-visible API changes
+Keep window, camera and browser code out of `nif-scene`, and parsing/conversion logic out
+of `nif-viewer-bevy` and `nif-viewer-lib`. All crates must use the same Bevy version, and
+the direct `wgpu` dependency must match the one Bevy uses. Record NuGet-visible API changes
 in `nif-viewer-blazor/NifViewer.Blazor/CHANGELOG.md`.
 
 ## Working rules

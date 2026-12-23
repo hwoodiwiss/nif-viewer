@@ -5,13 +5,6 @@ import initWasm, * as wasm from "./nif_viewer_lib.js";
 
 let initialized = false;
 
-// Renderer shaders and the NIF material package ship beside this module as
-// static web assets under _content/NifViewer.Blazor/{shaders,materials/nif}/.
-// They are located from this module's URL, so no global fetch redirection is
-// needed.
-const shaderBaseUrl = new URL("./shaders/", import.meta.url).href;
-const materialBaseUrl = new URL("./materials/nif/", import.meta.url).href;
-
 export async function init() {
   if (!initialized) {
     await initWasm();
@@ -19,11 +12,11 @@ export async function init() {
   }
 }
 
-// Resolves once the GPU device, shaders and pipelines are ready; rejects
+// Resolves once the GPU device is ready; rejects
 // with the initialisation error otherwise.
 export async function attach(canvasId) {
   await init();
-  await wasm.attach(canvasId, shaderBaseUrl, materialBaseUrl);
+  await wasm.attach(canvasId);
 }
 
 // { state, error, load: { ticket, name, state, error, diagnostics } }

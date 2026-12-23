@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use scene_viewer::{AppConfig, LightSettings, ViewerApp, ViewerEvent, ViewerHandle};
+use nif_viewer_bevy::bevy::prelude::{Last, MessageReader, Res, Window};
+use nif_viewer_bevy::bevy::window::WindowResized;
+use nif_viewer_bevy::{LightSettings, ViewerEvent, ViewerHandle, ViewerPlugin, ViewerState};
 use wasm_bindgen::prelude::*;
 
 use nif_scene::load_session;
@@ -43,15 +45,30 @@ fn init_wasm_logging() {
     });
 }
 
+fn record_events_system(handle: Res<ViewerHandle>) {
+    record_events(&handle);
+}
+
+/// Winit gives the canvas a fixed CSS size when it creates the window; let
+/// it follow the page layout instead.
+fn release_canvas_size(mut resized: MessageReader<WindowResized>) {
+    if resized.read().any(|e| e.width > 0.0 && e.height > 0.0) {
+        LIVE_CANVAS.with(|canvas| {
+            if let Some(canvas) = canvas.borrow().as_ref() {
+                let _ = canvas.set_attribute("style", "width: 100%; aspect-ratio: auto;");
+            }
+        });
+    }
+}
+
 fn record_events(handle: &ViewerHandle) {
     for event in handle.drain_events() {
         match event {
             // Hosts (e.g. EsmParser's browser smoke test) watch for these console
             // messages, which predate viewer_status(); keep their wording.
-            ViewerEvent::SceneUploaded { ticket, report } => update_status(ticket, |s| {
+            ViewerEvent::SceneUploaded { ticket } => update_status(ticket, |s| {
                 log::info!("loaded NIF model: {}", s.name);
                 s.state = "uploaded";
-                s.diagnostics.extend(report.diagnostics);
             }),
             ViewerEvent::SceneFailed { ticket, error } => update_status(ticket, |s| {
                 log::error!("failed to load NIF model {}: {}", s.name, error);
@@ -61,11 +78,9 @@ fn record_events(handle: &ViewerHandle) {
             ViewerEvent::SceneSuperseded { ticket } => {
                 update_status(ticket, |s| s.state = "superseded")
             }
-            ViewerEvent::FirstFrameSubmitted { ticket, .. } => {
+            ViewerEvent::FirstFrameSubmitted { ticket } => {
                 update_status(ticket, |s| s.state = "rendered")
             }
-            ViewerEvent::CaptureReady(image) => download_png(&image),
-            ViewerEvent::CaptureFailed(e) => log::error!("capture failed: {}", e),
             ViewerEvent::StateChanged(state) => log::info!("viewer state: {}", state.name()),
         }
     }
@@ -83,8 +98,9 @@ fn update_status(ticket: u64, f: impl FnOnce(&mut LoadStatus)) {
 fn queue_load(name: &str, nif_bytes: &[u8], files: &HashMap<String, Vec<u8>>) {
     let handle = handle();
     let (ticket, status) = match nif_scene::nif_to_scene(nif_bytes, files) {
-        Ok(converted) => {
-            let ticket = handle.replace_scene(converted.scene, true);
+        Ok(mut converted) => {
+            let diagnostics = std::mem::take(&mut converted.diagnostics);
+            let ticket = handle.replace_scene(converted, true);
             (
                 ticket,
                 LoadStatus {
@@ -92,7 +108,7 @@ fn queue_load(name: &str, nif_bytes: &[u8], files: &HashMap<String, Vec<u8>>) {
                     name: name.to_string(),
                     state: "queued",
                     error: None,
-                    diagnostics: converted.diagnostics,
+                    diagnostics,
                 },
             )
         }
@@ -114,85 +130,32 @@ fn queue_load(name: &str, nif_bytes: &[u8], files: &HashMap<String, Vec<u8>>) {
     LOAD_STATUS.with(|s| *s.borrow_mut() = status);
 }
 
-fn download_png(image: &scene_renderer::CapturedImage) {
-    use image::ImageEncoder;
-    let mut png_bytes = Vec::new();
-    if let Err(e) = image::codecs::png::PngEncoder::new(&mut png_bytes).write_image(
-        &image.rgba,
-        image.width,
-        image.height,
-        image::ExtendedColorType::Rgba8,
-    ) {
-        log::error!("screenshot PNG encode failed: {}", e);
-        return;
-    }
-    if let Err(e) = trigger_browser_download(&png_bytes, &format!("{}.png", image.label)) {
-        log::error!("screenshot download failed: {:?}", e);
-    }
-}
-
-fn trigger_browser_download(data: &[u8], filename: &str) -> Result<(), JsValue> {
-    use js_sys::{Array, Uint8Array};
-    use wasm_bindgen::JsCast;
-    use web_sys::{Blob, BlobPropertyBag, HtmlAnchorElement, Url};
-
-    let array = Array::new();
-    array.push(&Uint8Array::from(data).buffer());
-    let options = BlobPropertyBag::new();
-    options.set_type("image/png");
-    let blob = Blob::new_with_u8_array_sequence_and_options(&array, &options)?;
-    let url = Url::create_object_url_with_blob(&blob)?;
-    let document = web_sys::window()
-        .and_then(|w| w.document())
-        .ok_or_else(|| JsValue::from_str("no document"))?;
-    let anchor: HtmlAnchorElement = document.create_element("a")?.dyn_into()?;
-    anchor.set_href(&url);
-    anchor.set_download(filename);
-    anchor.click();
-    Url::revoke_object_url(&url)?;
-    Ok(())
-}
-
-fn with_trailing_slash(url: Option<String>, default: &str) -> String {
-    let url = url.unwrap_or_else(|| default.to_string());
-    if url.ends_with('/') {
-        url
-    } else {
-        format!("{}/", url)
-    }
-}
-
-async fn start(
-    canvas: web_sys::HtmlCanvasElement,
-    shader_base_url: Option<String>,
-    material_base_url: Option<String>,
-) -> Result<(), JsValue> {
-    let to_js = |e: scene_renderer::RendererError| JsValue::from_str(&e.to_string());
-    let shader_base = with_trailing_slash(shader_base_url, "shaders/");
-    let material_base =
-        with_trailing_slash(material_base_url, &format!("{}/", crate::NIF_MATERIALS_DIR));
+async fn start(canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
+    // Bevy panics without an adapter; report it to the caller instead.
+    nif_viewer_bevy::check_adapter()
+        .await
+        .map_err(|e| JsValue::from_str(&e))?;
     let handle = handle();
-    let shaders = scene_viewer::assets::fetch_shader_set(&shader_base)
-        .await
-        .map_err(to_js)?;
-    let materials = scene_viewer::assets::fetch_shader_set(&material_base)
-        .await
-        .map_err(to_js)?;
-    let material_types = crate::nif_material_types(&materials).map_err(to_js)?;
-    let app = ViewerApp::new(
-        AppConfig {
+    let id = canvas.id().replace('\\', "\\\\").replace('"', "\\\"");
+    // Winit multiplies this logical size by the device pixel ratio.
+    let dpr = web_sys::window()
+        .map(|w| w.device_pixel_ratio())
+        .unwrap_or(1.0);
+    let logical = |physical: u32| ((physical as f64 / dpr) as u32).max(1);
+    nif_viewer_bevy::viewer_app(
+        Window {
             title: "NIF Viewer".into(),
-            initial_size: (1920, 1080),
-            exit_on_escape: false,
-            canvas: Some(canvas),
-            resized_canvas_style: Some("width: 100%; aspect-ratio: auto;".into()),
+            canvas: Some(format!("[id=\"{}\"]", id)),
+            resolution: (logical(canvas.width()), logical(canvas.height())).into(),
+            ..Default::default()
         },
-        crate::viewer_config(LightSettings::default(), material_types),
-        shaders,
-        handle.clone(),
+        ViewerPlugin {
+            handle: handle.clone(),
+            ..Default::default()
+        },
     )
-    .on_frame(record_events);
-    app.spawn().map_err(|e| JsValue::from_str(&e.to_string()))?;
+    .add_systems(Last, (record_events_system, release_canvas_size))
+    .run();
     handle.wait_ready().await.map_err(|e| JsValue::from_str(&e))
 }
 
@@ -209,13 +172,14 @@ pub fn run_wasm() -> Result<(), JsValue> {
     canvas.set_width(1920);
     canvas.set_height(1080);
     canvas.set_attribute("style", "width: 100%; aspect-ratio: 16/9;")?;
+    canvas.set_id("nif-viewer-canvas");
     document
         .body()
         .ok_or_else(|| JsValue::from_str("no body"))?
         .append_child(&canvas)?;
     LIVE_CANVAS.with(|c| *c.borrow_mut() = Some(canvas.clone()));
     wasm_bindgen_futures::spawn_local(async move {
-        if let Err(e) = start(canvas, None, None).await {
+        if let Err(e) = start(canvas).await {
             log::error!("viewer start failed: {:?}", e);
         }
     });
@@ -223,18 +187,17 @@ pub fn run_wasm() -> Result<(), JsValue> {
 }
 
 /// Attach the viewer to the `<canvas>` with the given id. Resolves once the
-/// GPU device, shaders and pipelines are ready, or rejects with the failure.
+/// GPU device is ready, or rejects with the failure.
 ///
-/// `shader_base_url` locates the renderer's `manifest.json` and WGSL files
-/// (default `"shaders/"`) and `material_base_url` the NIF material package
-/// (default `"materials/nif/"`), both relative to the page. Safe to call again
+/// The shader and material base URLs are ignored: shaders are built into the
+/// module. They remain so existing callers keep working. Safe to call again
 /// after DOM re-renders (SPA/Blazor navigation): the live canvas is swapped
 /// into the new element's place.
 #[wasm_bindgen]
 pub async fn attach(
     canvas_id: String,
-    shader_base_url: Option<String>,
-    material_base_url: Option<String>,
+    _shader_base_url: Option<String>,
+    _material_base_url: Option<String>,
 ) -> Result<(), JsValue> {
     use wasm_bindgen::JsCast;
 
@@ -281,7 +244,7 @@ pub async fn attach(
     canvas.set_width(width);
     canvas.set_height(height);
     LIVE_CANVAS.with(|cell| *cell.borrow_mut() = Some(canvas.clone()));
-    start(canvas, shader_base_url, material_base_url).await
+    start(canvas).await
 }
 
 /// Viewer lifecycle and latest load status as a JS object:
@@ -296,9 +259,7 @@ pub fn viewer_status() -> Result<JsValue, JsValue> {
     let load = LOAD_STATUS.with(|s| s.borrow().clone());
     let state = handle.state();
     let error = match &state {
-        scene_viewer::ViewerState::Failed(e) | scene_viewer::ViewerState::DeviceLost(e) => {
-            Some(e.clone())
-        }
+        ViewerState::Failed(e) | ViewerState::DeviceLost(e) => Some(e.clone()),
         _ => None,
     };
     let json = serde_json::json!({
@@ -337,14 +298,15 @@ pub fn set_light(
     ambient: f32,
     auto_orbit: bool,
 ) {
-    let mut light = scene_types::DirectionalLight {
-        direction: [x, y, z],
+    let mut light = LightSettings {
+        direction: [x, y, z].into(),
         colour: [r, g, b],
         intensity,
         ambient,
+        auto_orbit,
     };
     light.direction = light.normalized_direction();
-    handle().set_light(LightSettings { light, auto_orbit });
+    handle().set_light(light);
 }
 
 /// Queue a NIF model for display. `files` must be a plain JS object mapping

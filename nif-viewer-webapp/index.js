@@ -3,7 +3,7 @@ import * as wasm from "../nif-viewer-lib/pkg/nif_viewer_lib";
 // Expose the module for external hosts (Blazor interop, debugging, tests).
 window.nifViewer = wasm;
 
-wasm.attach("nif-canvas", "shaders/").catch((e) => {
+wasm.attach("nif-canvas").catch((e) => {
   document.getElementById("status").textContent = `Viewer failed to start: ${e}`;
 });
 

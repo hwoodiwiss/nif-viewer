@@ -24,7 +24,7 @@ public sealed class NifViewerInterop(IJSRuntime jsRuntime) : IAsyncDisposable
 
     /// <summary>
     /// Starts the renderer attached to the canvas with the given element id.
-    /// Completes once the GPU device, shaders and pipelines are ready; throws a
+    /// Completes once the GPU device is ready; throws a
     /// <see cref="JSException"/> if initialisation fails (for example, no WebGPU adapter).
     /// </summary>
     public async Task AttachAsync(string canvasId)

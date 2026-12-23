@@ -1,16 +1,21 @@
-//! CPU-side conversion of a parsed [`NifScene`] into renderer-neutral meshes.
+//! CPU-side conversion of a parsed [`NifScene`] into Bevy meshes.
 //!
 //! Pure functions with no GPU dependency so the conversion can be unit tested.
 
 use std::collections::HashMap;
 
-use scene_types::MeshData;
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::Aabb;
+use bevy::math::Vec3;
+use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 
+use crate::geometry::{compute_normals, generate_tangents, normalize_or};
 use crate::nif::{Geometry, MaterialInfo, NifScene};
 
 /// A converted mesh with world transform and Z-up → Y-up rotation baked in.
 pub struct BuiltMesh {
-    pub mesh: MeshData,
+    pub name: String,
+    pub mesh: Mesh,
     /// Index into [`BuiltModel::materials`].
     pub material: usize,
 }
@@ -19,6 +24,8 @@ pub struct BuiltMesh {
 pub struct BuiltModel {
     pub meshes: Vec<BuiltMesh>,
     pub materials: Vec<MaterialInfo>,
+    /// World-space bounds of all vertices.
+    pub bounds: Aabb,
 }
 
 /// Key used to deduplicate materials across mesh instances. Includes every
@@ -41,7 +48,8 @@ fn z_up_to_y_up(v: [f32; 3]) -> [f32; 3] {
 }
 
 fn transform_point(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
-    scene_types::transform_point(m, p)
+    let v = transform_dir(m, p);
+    [v[0] + m[3][0], v[1] + m[3][1], v[2] + m[3][2]]
 }
 
 fn transform_dir(m: &[[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
@@ -61,6 +69,10 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
     }
 }
 
+fn finite<const N: usize>(values: &[[f32; N]]) -> bool {
+    values.iter().all(|v| v.iter().all(|c| c.is_finite()))
+}
+
 /// Convert a parsed NIF scene into renderer-space meshes.
 ///
 /// Positions are transformed by each instance's world transform, normals and
@@ -68,9 +80,15 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
 /// Y-up. The result must be drawn with identity instance transforms. Mesh
 /// instances whose geometry is still [`Geometry::External`] (unresolved) are
 /// skipped with a warning. UVs, vertex colours and tangent handedness are
-/// preserved; missing normals are generated from the transformed positions.
-pub fn build_model(scene: &NifScene) -> BuiltModel {
+/// preserved; missing normals, tangents and colours are generated, so every
+/// mesh has the attributes [`crate::materials::BethesdaMaterial`] needs.
+///
+/// Fails when nothing renderable remains or a mesh has out-of-range indices
+/// or non-finite attributes.
+pub fn build_model(scene: &NifScene) -> anyhow::Result<BuiltModel> {
     let mut meshes = Vec::new();
+    let mut min = Vec3::INFINITY;
+    let mut max = Vec3::NEG_INFINITY;
     let mut materials: Vec<MaterialInfo> = Vec::new();
     let mut material_index: HashMap<String, usize> = HashMap::new();
     for instance in &scene.meshes {
@@ -91,6 +109,21 @@ pub fn build_model(scene: &NifScene) -> BuiltModel {
 
         let m = &instance.transform;
         let n = data.positions.len();
+        if data.indices.len() % 3 != 0 {
+            anyhow::bail!(
+                "mesh '{}' index count {} is not a multiple of 3",
+                instance.name,
+                data.indices.len()
+            );
+        }
+        if let Some(index) = data.indices.iter().find(|&&i| i as usize >= n) {
+            anyhow::bail!(
+                "mesh '{}' index {} out of range for {} vertices",
+                instance.name,
+                index,
+                n
+            );
+        }
         let has_normals = data.normals.len() == n;
         let has_tangents = has_normals && data.tangents.len() == n;
 
@@ -100,15 +133,18 @@ pub fn build_model(scene: &NifScene) -> BuiltModel {
             .map(|&p| z_up_to_y_up(transform_point(m, p)))
             .collect();
 
-        let normals = if has_normals {
+        let normals: Vec<[f32; 3]> = if has_normals {
             data.normals
                 .iter()
-                .map(|&v| normalize(z_up_to_y_up(transform_dir(m, v))))
+                .map(|&v| normalize_or(z_up_to_y_up(transform_dir(m, v)), [0.0, 1.0, 0.0]))
                 .collect()
         } else {
-            scene_types::compute_normals(&positions, &data.indices)
+            compute_normals(&positions, &data.indices)
         };
-        let tangents = has_tangents.then(|| {
+        let uvs: Vec<[f32; 2]> = (0..n)
+            .map(|i| data.uvs.get(i).copied().unwrap_or([0.0, 0.0]))
+            .collect();
+        let tangents: Vec<[f32; 4]> = if has_tangents {
             data.tangents
                 .iter()
                 .map(|t| {
@@ -116,10 +152,26 @@ pub fn build_model(scene: &NifScene) -> BuiltModel {
                     [d[0], d[1], d[2], if t[3] < 0.0 { -1.0 } else { 1.0 }]
                 })
                 .collect()
-        });
-        let uv0 = (0..n)
-            .map(|i| data.uvs.get(i).copied().unwrap_or([0.0, 0.0]))
-            .collect();
+        } else {
+            generate_tangents(&positions, &normals, &uvs, &data.indices)
+        };
+        let colors = if data.colors.len() == n {
+            data.colors.clone()
+        } else {
+            vec![[1.0; 4]; n]
+        };
+        if !(finite(&positions)
+            && finite(&normals)
+            && finite(&uvs)
+            && finite(&tangents)
+            && finite(&colors))
+        {
+            anyhow::bail!("mesh '{}' contains non-finite values", instance.name);
+        }
+        for &p in &positions {
+            min = min.min(p.into());
+            max = max.max(p.into());
+        }
 
         let key = material_key(&instance.material);
         let material = *material_index.entry(key).or_insert_with(|| {
@@ -128,24 +180,29 @@ pub fn build_model(scene: &NifScene) -> BuiltModel {
         });
 
         meshes.push(BuiltMesh {
-            mesh: MeshData {
-                name: instance.name.clone(),
-                positions,
-                indices: data.indices.clone(),
-                normals: Some(normals),
-                uv0: Some(uv0),
-                colors: (data.colors.len() == n).then(|| data.colors.clone()),
-                tangents,
-            },
+            name: instance.name.clone(),
+            mesh: Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::RENDER_WORLD,
+            )
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+            .with_inserted_indices(Indices::U32(data.indices.clone())),
             material,
         });
     }
 
-    if materials.is_empty() {
-        materials.push(MaterialInfo::default());
+    if meshes.is_empty() {
+        anyhow::bail!("NIF contains no renderable meshes");
     }
-
-    BuiltModel { meshes, materials }
+    Ok(BuiltModel {
+        meshes,
+        materials,
+        bounds: Aabb::from_min_max(min, max),
+    })
 }
 
 /// Normalize a resource path: lowercase, forward slashes, and remove the
@@ -215,6 +272,63 @@ pub fn lookup_file<'a>(files: &'a HashMap<String, Vec<u8>>, path: &str) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nif::{MeshData, NifMeshInstance};
+
+    fn triangle(edit: impl FnOnce(&mut MeshData)) -> NifScene {
+        let mut data = MeshData {
+            positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            indices: vec![0, 1, 2],
+            ..MeshData::default()
+        };
+        edit(&mut data);
+        NifScene {
+            meshes: vec![NifMeshInstance {
+                name: "tri".into(),
+                transform: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [5.0, 0.0, 0.0, 1.0],
+                ],
+                geometry: Geometry::Embedded(data),
+                material: MaterialInfo::default(),
+            }],
+        }
+    }
+
+    #[test]
+    fn meshes_have_every_attribute_the_material_needs() {
+        let built = build_model(&triangle(|_| {})).unwrap();
+        for attribute in [
+            Mesh::ATTRIBUTE_POSITION,
+            Mesh::ATTRIBUTE_NORMAL,
+            Mesh::ATTRIBUTE_UV_0,
+            Mesh::ATTRIBUTE_TANGENT,
+            Mesh::ATTRIBUTE_COLOR,
+        ] {
+            let values = built.meshes[0].mesh.attribute(attribute).unwrap();
+            assert_eq!(values.len(), 3);
+        }
+        assert_eq!(built.bounds.min(), Vec3::new(5.0, 0.0, -1.0).into());
+        assert_eq!(built.bounds.max(), Vec3::new(6.0, 0.0, 0.0).into());
+    }
+
+    #[test]
+    fn invalid_geometry_is_rejected() {
+        let error = |edit: fn(&mut MeshData)| build_model(&triangle(edit)).err().unwrap();
+        assert!(error(|m| m.indices[2] = 3)
+            .to_string()
+            .contains("out of range"));
+        assert!(error(|m| m.indices.push(0))
+            .to_string()
+            .contains("multiple of 3"));
+        assert!(error(|m| m.positions[1][0] = f32::NAN)
+            .to_string()
+            .contains("non-finite"));
+        assert!(error(|m| m.indices.clear())
+            .to_string()
+            .contains("no renderable meshes"));
+    }
 
     #[test]
     fn material_texture_hints_mirrors_materials_tree() {
@@ -283,28 +397,12 @@ mod native_tests {
         scene
     }
 
-    fn assert_built_model_sane(built: &BuiltModel) {
-        assert!(!built.meshes.is_empty(), "expected at least one mesh");
-        let scene = scene_types::SceneData {
-            meshes: built.meshes.iter().map(|m| m.mesh.clone()).collect(),
-            materials: vec![Default::default()],
-            instances: (0..built.meshes.len())
-                .map(|i| scene_types::InstanceDesc::new(i, 0))
-                .collect(),
-            ..Default::default()
-        };
-        scene
-            .validate()
-            .expect("built meshes must be valid renderer input");
-    }
-
     #[test]
     #[ignore = "requires NIF_STARFIELD_DATA_ROOT (extracted Starfield data folder)"]
     fn builds_marker_north() {
         let root = crate::starfield_data_root();
         let scene = load_scene(&root, "meshes/marker_north.nif");
-        let built = build_model(&scene);
-        assert_built_model_sane(&built);
+        assert!(!build_model(&scene).unwrap().meshes.is_empty());
     }
 
     #[test]
@@ -312,8 +410,7 @@ mod native_tests {
     fn builds_furniture_with_materials() {
         let root = crate::starfield_data_root();
         let scene = load_scene(&root, "meshes/furniture/sit_chairleatherlowback01.nif");
-        let built = build_model(&scene);
-        assert_built_model_sane(&built);
+        let built = build_model(&scene).unwrap();
 
         // Verify .mat / .dds lookup logic against loose files on disk.
         let mut found_mat = 0usize;

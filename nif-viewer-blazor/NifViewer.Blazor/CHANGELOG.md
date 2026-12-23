@@ -1,5 +1,28 @@
 # NifViewer.Blazor changelog
 
+## 0.1.0-preview.10
+
+No C# API changes. The custom wgpu renderer is replaced by
+[Bevy](https://bevyengine.org) 0.20 (still WebGPU). NIF materials keep the same
+shading and the existing regression baselines still pass; edges are now
+smoothed with 4x MSAA.
+
+**Download size:** the WASM module is much larger than in preview.9
+(15.1 MB, about 3.5 MB with Brotli; previously 0.96 MB and 0.38 MB).
+
+### WASM exports
+
+| Export | Kind | Details |
+|---|---|---|
+| `attach(canvasId, shaderBaseUrl?, materialBaseUrl?)` | Behaviour | Both URLs are ignored; shaders are embedded in the module. Existing calls keep working. |
+| Screenshot (Backspace) | Behaviour | Downloads one `screenshot_NNNN_frame_output.png`, numbered from 0000; `frame_scene.png` is gone. |
+
+### Static web assets
+
+| Asset | Kind |
+|---|---|
+| `shaders/*`, `materials/nif/*` | **Removed** |
+
 ## 0.1.0-preview.9
 
 No C# API changes. Rendering output is unchanged (same regression baselines).

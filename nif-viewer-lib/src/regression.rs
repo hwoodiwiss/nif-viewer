@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 
-use scene_renderer::{ContextDesc, GpuContext, Renderer, RendererDesc, RendererError, ViewDesc};
-use scene_types::{Camera, DirectionalLight, ViewParams};
+use nif_viewer_bevy::bevy::mesh::{Mesh, VertexAttributeValues};
+use nif_viewer_bevy::headless::HeadlessViewer;
+use nif_viewer_bevy::{LightSettings, ViewerEvent};
 
 /// CPU conversion output for one mesh, in renderer (Y-up) space.
 #[derive(Debug, Clone)]
@@ -28,6 +29,13 @@ pub struct ConvertedModel {
     pub bounds_radius: f32,
 }
 
+fn float3(values: Option<&VertexAttributeValues>) -> Vec<[f32; 3]> {
+    values
+        .and_then(VertexAttributeValues::as_float3)
+        .map(<[_]>::to_vec)
+        .unwrap_or_default()
+}
+
 /// Parse, resolve external geometry and convert a NIF without the GPU.
 pub fn convert_nif(nif: &[u8], files: &HashMap<String, Vec<u8>>) -> anyhow::Result<ConvertedModel> {
     let built = nif_scene::nif_scene::parse_and_build(nif, files)?;
@@ -37,27 +45,29 @@ pub fn convert_nif(nif: &[u8], files: &HashMap<String, Vec<u8>>) -> anyhow::Resu
         .map(|m| (m.mat_path.clone(), m.diffuse.clone(), m.normal.clone()))
         .collect();
     let converted = nif_scene::nif_scene::scene_from_built(built, files);
-    let scene = &converted.scene;
-    let bounds = scene.bounds().expect("non-empty scene has bounds");
     Ok(ConvertedModel {
-        meshes: scene
-            .instances
+        meshes: converted
+            .meshes
             .iter()
-            .map(|instance| {
-                let m = &scene.meshes[instance.mesh];
-                ConvertedMesh {
-                    name: m.name.clone(),
-                    positions: m.positions.clone(),
-                    normals: m.normals.clone().unwrap_or_default(),
-                    uvs: m.uv0.clone().unwrap_or_default(),
-                    indices: m.indices.clone(),
-                    material: instance.material,
-                }
+            .map(|m| ConvertedMesh {
+                name: m.name.clone(),
+                positions: float3(m.mesh.attribute(Mesh::ATTRIBUTE_POSITION)),
+                normals: float3(m.mesh.attribute(Mesh::ATTRIBUTE_NORMAL)),
+                uvs: match m.mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+                    Some(VertexAttributeValues::Float32x2(uvs)) => uvs.clone(),
+                    _ => Vec::new(),
+                },
+                indices: m
+                    .mesh
+                    .indices()
+                    .map(|indices| indices.iter().map(|i| i as u32).collect())
+                    .unwrap_or_default(),
+                material: m.material,
             })
             .collect(),
         materials,
-        bounds_center: bounds.center(),
-        bounds_radius: bounds.radius(),
+        bounds_center: converted.bounds.center.into(),
+        bounds_radius: converted.bounding_radius(),
     })
 }
 
@@ -72,9 +82,9 @@ pub struct RegressionLight {
 
 impl Default for RegressionLight {
     fn default() -> Self {
-        let d = DirectionalLight::default();
+        let d = LightSettings::default();
         Self {
-            direction: d.direction,
+            direction: d.direction.into(),
             colour: d.colour,
             intensity: d.intensity,
             ambient: d.ambient,
@@ -82,10 +92,10 @@ impl Default for RegressionLight {
     }
 }
 
-pub type RenderedImage = scene_renderer::CapturedImage;
+pub type RenderedImage = nif_viewer_bevy::headless::CapturedImage;
 
-/// Render the NIF as the viewer frames it (render scale 2, sRGB output).
-/// Returns `None` when no wgpu adapter is available.
+/// Render the NIF as the viewer frames it (sRGB output). Returns `None` when
+/// no wgpu adapter is available.
 pub fn render_nif_offscreen(
     nif: &[u8],
     files: &HashMap<String, Vec<u8>>,
@@ -93,49 +103,27 @@ pub fn render_nif_offscreen(
     height: u32,
     light: RegressionLight,
 ) -> anyhow::Result<Option<RenderedImage>> {
-    futures::executor::block_on(async {
-        let ctx = match GpuContext::new_offscreen(&ContextDesc::default()).await {
-            Ok(ctx) => ctx,
-            Err(RendererError::NoAdapter(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let shaders =
-            scene_viewer::assets::load_shader_dir(&scene_renderer::packaged_shader_dir())?;
-        let materials =
-            scene_viewer::assets::load_shader_dir(&nif_scene::materials::packaged_material_dir())?;
-        let mut renderer = Renderer::new(
-            &ctx,
-            &shaders,
-            RendererDesc::new(scene_renderer::wgpu::TextureFormat::Rgba8UnormSrgb),
-        )?;
-        for material_type in crate::nif_material_types(&materials)? {
-            renderer.register_material_type(&material_type)?;
-        }
-        let converted = nif_scene::nif_to_scene(nif, files)?;
-        let bounds = converted
-            .scene
-            .bounds()
-            .expect("non-empty scene has bounds");
-        let (scene, _) = renderer.upload_scene(&converted.scene)?;
-        let view = renderer.create_view(ViewDesc {
-            width,
-            height,
-            render_scale: 2.0,
-        })?;
-        let params = ViewParams {
-            camera: Camera::framing(bounds.center(), bounds.radius()),
-            light: DirectionalLight {
-                direction: light.direction,
-                colour: light.colour,
-                intensity: light.intensity,
-                ambient: light.ambient,
-            },
-            clear_color: [0.0, 0.0, 0.0, 1.0],
-        };
-        Ok(Some(
-            renderer
-                .render_to_image(&view, Some(scene), &params)
-                .await?,
-        ))
-    })
+    let light = LightSettings {
+        direction: light.direction.into(),
+        colour: light.colour,
+        intensity: light.intensity,
+        ambient: light.ambient,
+        auto_orbit: false,
+    };
+    if futures::executor::block_on(nif_viewer_bevy::check_adapter()).is_err() {
+        return Ok(None);
+    }
+    let mut viewer = HeadlessViewer::new(width, height, light).map_err(anyhow::Error::msg)?;
+    viewer
+        .handle()
+        .replace_scene(nif_scene::nif_to_scene(nif, files)?, true);
+    viewer
+        .wait_for(|event| match event {
+            ViewerEvent::FirstFrameSubmitted { .. } => Some(Ok(())),
+            ViewerEvent::SceneFailed { error, .. } => Some(Err(error)),
+            _ => None,
+        })
+        .and_then(|result| result)
+        .map_err(anyhow::Error::msg)?;
+    viewer.capture().map(Some).map_err(anyhow::Error::msg)
 }

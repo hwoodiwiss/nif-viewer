@@ -1,0 +1,43 @@
+[package]
+name = "nif-viewer-bevy"
+version = "0.1.0"
+authors = ["Hugo Woodiwiss <hj.woodiwiss@gmail.com>"]
+edition = "2021"
+description = "Bevy plugin that displays converted NIF models: camera navigation, lighting, load status and capture."
+license = "MIT"
+
+[dependencies]
+nif-scene = { path = "../nif-scene", version = "0.1.0" }
+bevy = { version = "0.20.1", default-features = false, features = [
+    "std",
+    "async_executor",
+    "bevy_asset",
+    "bevy_color",
+    "bevy_core_pipeline",
+    "bevy_image",
+    "bevy_light",
+    "bevy_mesh",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_window",
+    "bevy_winit",
+    "keyboard",
+    "png",
+] }
+# The wgpu Bevy uses, to check for an adapter before Bevy requires one. 30.0.0
+# mistakes a missing browser adapter for a real one.
+wgpu = { version = "30.0.1", default-features = false }
+futures = "0.3"
+log = "0.4"
+# Forwards Bevy's tracing events to `log`, which the hosts already set up.
+tracing = { version = "0.1", default-features = false, features = ["log"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["multi_threaded", "x11", "wayland"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Load libwayland at run time so it is not needed to build.
+winit = { version = "0.30.13", default-features = false, features = ["wayland-dlopen"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["webgpu"] }

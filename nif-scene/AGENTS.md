@@ -5,8 +5,9 @@
 - Keep `src/nif` parsing independent of filesystem, browser, and GPU access. Return
   parsed data and dependency paths; let loaders/hosts resolve external resources.
   Filesystem resolution belongs only in the native-only `disk` module.
-- This crate must build for native and wasm32 without GPU, window or browser
-  dependencies. WASM exports live in `nif-viewer-lib`, which consumes this crate.
+- This crate must build for native and wasm32 without window or browser
+  dependencies. It uses Bevy for asset types and `BethesdaMaterial`; conversion
+  must work without a GPU. WASM exports live in `nif-viewer-lib`.
 - Keep the staged dependency-loading contract in `load_session.rs`: NIF parsing
   reveals dependencies, supplied materials may reveal further textures, then finish
   queues the model. Preserve normalized paths and missing-dependency reporting.

@@ -1,6 +1,6 @@
 //! Game texture decoding: DDS (BC1-5, BC7, uncompressed) to RGBA8 and ORM
-//! packing. The output is plain RGBA8 for [`scene_types::ImageData`]; the
-//! renderer never sees container formats.
+//! packing. The output is plain RGBA8, so nothing downstream sees container
+//! formats.
 
 /// Tightly packed RGBA8 pixels.
 #[derive(Debug, Clone, PartialEq, Eq)]
