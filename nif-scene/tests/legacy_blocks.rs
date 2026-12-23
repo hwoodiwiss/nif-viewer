@@ -1,6 +1,6 @@
 //! Generated Fallout 3-style NIFs with geometry, node, material, texturing, animation and
 //! collision blocks; no proprietary fixture is needed.
-use nif_scene::nif::{nif_structure, parse_nif, Geometry, NifScene};
+use nif_scene::nif::{nif_structure, parse_nif, Falloff, Geometry, MaterialInfo, NifScene, Unlit};
 use serde_json::{json, Value};
 
 const NONE: i32 = -1;
@@ -454,4 +454,118 @@ fn early_streams_have_16_bit_object_flags() {
     ];
     let scene = parse_nif(&nif_version(&file, 21)).unwrap();
     assert_eq!(heights(&scene), [5.0]);
+}
+
+/// Shape with an alpha, a material and an unlit shader property.
+fn effect(alpha_flags: u16, flags: [i32; 2], emissive: [f32; 3]) -> Vec<(&'static str, Out)> {
+    vec![
+        (
+            "NiTriShape",
+            out()
+                .net(0, NONE)
+                .i32(&[SHOWN])
+                .f32(&[0.0, 0.0, 0.0])
+                .f32(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+                .f32(&[1.0])
+                .i32(&[3, 2, 3, 4, NONE]) // properties, collision
+                .i32(&[1, NONE])
+                .i32(&[0, NONE]) // materials
+                .u8(&[0]),
+        ),
+        ("NiTriShapeData", shape_data(&[0, 1, 2])),
+        (
+            "NiAlphaProperty",
+            out().net(NONE, NONE).u16(alpha_flags).u8(&[100]),
+        ),
+        (
+            "NiMaterialProperty",
+            out()
+                .net(1, NONE)
+                .f32(&[0.0; 3])
+                .f32(&emissive)
+                .f32(&[10.0, 0.25, 2.0]), // glossiness, alpha, emissive multiplier
+        ),
+        (
+            "BSShaderNoLightingProperty",
+            out()
+                .net(NONE, NONE)
+                .u16(1)
+                .i32(&[33])
+                .i32(&flags)
+                .f32(&[1.0])
+                .i32(&[3])
+                .string("Textures\\Effects\\Beam.dds")
+                .f32(&[0.9, 0.2, 1.0, 0.0]),
+        ),
+    ]
+}
+
+fn effect_material(alpha_flags: u16, flags: [i32; 2], emissive: [f32; 3]) -> MaterialInfo {
+    let mut scene = parse_nif(&nif(&effect(alpha_flags, flags, emissive))).unwrap();
+    scene.meshes.remove(0).material
+}
+
+#[test]
+fn an_unlit_shader_gives_texture_tint_opacity_and_blending() {
+    // Blend source alpha with one; vertex alpha and falloff flags.
+    let m = effect_material(0x100D, [0x48, 0], [0.5, 0.25, 0.0]);
+    assert_eq!(m.diffuse.as_deref(), Some("textures/effects/beam.dds"));
+    assert!(m.alpha_blend && !m.alpha_test);
+    assert_eq!((m.src_blend, m.dst_blend, m.alpha), (6, 0, 0.25));
+    assert!(m.vertex_alpha && !m.depth_write && !m.decal);
+    let falloff = Falloff {
+        start: 0.9,
+        stop: 0.2,
+        start_opacity: 1.0,
+        stop_opacity: 0.0,
+    };
+    assert_eq!(
+        m.unlit,
+        Some(Unlit {
+            tint: [1.0, 0.5, 0.0],
+            falloff: Some(falloff)
+        })
+    );
+}
+
+#[test]
+fn shader_and_alpha_flags_are_told_apart() {
+    // Blend source alpha with its inverse, test "greater"; decal, depth write.
+    let m = effect_material(0x12ED, [1 << 26, 1], [0.0; 3]);
+    assert_eq!((m.src_blend, m.dst_blend), (6, 7));
+    assert!(m.alpha_blend && m.alpha_test && m.depth_write && m.decal);
+    assert_eq!(m.alpha_threshold, 100);
+    assert!(!m.vertex_alpha);
+    let unlit = m.unlit.unwrap();
+    assert_eq!((unlit.tint, unlit.falloff), ([1.0; 3], None));
+
+    // The "always" test function never discards.
+    assert!(!effect_material(0x0200, [0, 0], [0.0; 3]).alpha_test);
+}
+
+#[test]
+fn unlit_shader_fields_are_listed() {
+    let blocks = effect(0x100D, [0x48, 1], [0.0; 3]);
+    let s = nif_structure(&nif(&blocks)).unwrap();
+    assert_eq!(fields(&s, 4)["shaderFlags1"], 0x48);
+    assert_eq!(fields(&s, 4)["shaderFlags2"], 1);
+    assert_eq!(fields(&s, 4)["texture"], "Textures\\Effects\\Beam.dds");
+    assert_eq!(fields(&s, 4)["falloff"]["startOpacity"], 1.0);
+}
+
+#[test]
+fn the_clamp_mode_says_which_way_textures_repeat() {
+    let expected = [[false, false], [false, true], [true, false], [true, true]];
+    for (mode, wrap) in expected.iter().enumerate() {
+        let mut blocks = effect(0, [0, 0], [0.0; 3]);
+        let clamp = 12 + 2 + 4 + 8 + 4;
+        blocks[4].1 .0[clamp] = mode as u8;
+        let file = nif(&blocks);
+        assert_eq!(parse_nif(&file).unwrap().meshes[0].material.wrap, *wrap);
+        let s = nif_structure(&file).unwrap();
+        assert_eq!(fields(&s, 4)["textureClampMode"], mode);
+    }
+    // Without a shader, textures repeat.
+    let scene = parse_nif(&nif(&blocks())).unwrap();
+    assert_eq!(scene.meshes[0].material.wrap, [true, true]);
 }

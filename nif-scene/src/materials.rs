@@ -6,8 +6,8 @@ use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError,
-    TextureDimension, TextureFormat,
+    AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, Extent3d,
+    RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
 };
 use bevy::shader::ShaderRef;
 
@@ -28,16 +28,32 @@ pub const DEFAULT_ORM_TEXTURE: Handle<Image> = uuid_handle!("0b1f7c52-55ab-4b52-
 /// that has [`Tonemapping::None`](bevy::core_pipeline::tonemapping::Tonemapping).
 ///
 /// Light illuminance and ambient brightness are plain radiance multipliers;
-/// camera exposure is ignored. Always opaque, and draws both faces. Meshes
-/// need positions, normals, UVs, tangents and colours, as produced by
+/// camera exposure is ignored. Draws both faces. Blended meshes are drawn after
+/// the others, farthest first by the centre of their bounds. Meshes need
+/// positions, normals, UVs, tangents and colours, as produced by
 /// [`crate::nif_model::build_model`].
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
+#[bind_group_data(BethesdaMaterialKey)]
 pub struct BethesdaMaterial {
     #[uniform(0)]
     pub base_color_factor: LinearRgba,
+    /// Opacity of unlit materials by viewing angle: cosines of the start and
+    /// stop angles, then the opacities at each.
+    #[uniform(0)]
+    pub falloff: Vec4,
     /// 1.0 multiplies albedo by the vertex colour, 0.0 ignores it.
     #[uniform(0)]
     pub vertex_color_weight: f32,
+    /// 1.0 multiplies opacity by the vertex colour alpha, 0.0 ignores it.
+    #[uniform(0)]
+    pub vertex_alpha_weight: f32,
+    /// Only draw where opacity is above this. Negative draws everywhere.
+    #[uniform(0)]
+    pub alpha_threshold: f32,
+    /// 1.0 shows the texture, factor and vertex colour as they are, without
+    /// lights or tone mapping. 0.0 is lit.
+    #[uniform(0)]
+    pub unlit: f32,
     #[texture(1)]
     #[sampler(2)]
     pub diffuse: Handle<Image>,
@@ -48,16 +64,53 @@ pub struct BethesdaMaterial {
     #[texture(5)]
     #[sampler(6)]
     pub orm: Handle<Image>,
+    /// How to mix with what is behind. `None` is opaque.
+    pub blend: Option<Blend>,
+    /// Draw in front of a surface at the same depth.
+    pub decal: bool,
 }
+
+/// Colour blending of a transparent [`BethesdaMaterial`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Blend {
+    pub src: BlendFactor,
+    pub dst: BlendFactor,
+    pub depth_write: bool,
+}
+
+/// The parts of [`BethesdaMaterial`] that need their own render pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BethesdaMaterialKey {
+    blend: Option<Blend>,
+    decal: bool,
+}
+
+impl From<&BethesdaMaterial> for BethesdaMaterialKey {
+    fn from(material: &BethesdaMaterial) -> Self {
+        Self {
+            blend: material.blend,
+            decal: material.decal,
+        }
+    }
+}
+
+/// Smallest depth steps a decal is moved towards the camera.
+const DECAL_DEPTH_BIAS: i32 = 16;
 
 impl Default for BethesdaMaterial {
     fn default() -> Self {
         Self {
             base_color_factor: LinearRgba::WHITE,
+            falloff: Vec4::new(1.0, 0.0, 1.0, 1.0),
             vertex_color_weight: 0.0,
+            vertex_alpha_weight: 0.0,
+            alpha_threshold: -1.0,
+            unlit: 0.0,
             diffuse: DEFAULT_DIFFUSE_TEXTURE,
             normal: DEFAULT_NORMAL_TEXTURE,
             orm: DEFAULT_ORM_TEXTURE,
+            blend: None,
+            decal: false,
         }
     }
 }
@@ -69,6 +122,16 @@ impl Material for BethesdaMaterial {
 
     fn fragment_shader() -> ShaderRef {
         SHADER_PATH.into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        if self.blend.is_some() {
+            AlphaMode::Blend
+        } else if self.alpha_threshold >= 0.0 {
+            AlphaMode::Mask(self.alpha_threshold)
+        } else {
+            AlphaMode::Opaque
+        }
     }
 
     fn enable_prepass() -> bool {
@@ -83,10 +146,37 @@ impl Material for BethesdaMaterial {
         _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialPipelineKey<Self>,
+        key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
         // NIF two-sidedness flags are not yet interpreted; draw both faces.
         descriptor.primitive.cull_mode = None;
+        let BethesdaMaterialKey { blend, decal } = key.bind_group_data;
+        if let Some(depth_stencil) = descriptor.depth_stencil.as_mut() {
+            if let Some(blend) = blend {
+                depth_stencil.depth_write_enabled = Some(blend.depth_write);
+            }
+            if decal {
+                depth_stencil.bias.constant = DECAL_DEPTH_BIAS;
+            }
+        }
+        if let (Some(blend), Some(fragment)) = (blend, descriptor.fragment.as_mut()) {
+            fragment.shader_defs.push("BLENDED".into());
+            for target in fragment.targets.iter_mut().flatten() {
+                target.blend = Some(BlendState {
+                    color: BlendComponent {
+                        src_factor: blend.src,
+                        dst_factor: blend.dst,
+                        operation: BlendOperation::Add,
+                    },
+                    // Keep the canvas opaque.
+                    alpha: BlendComponent {
+                        src_factor: BlendFactor::Zero,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -119,14 +209,22 @@ impl Plugin for BethesdaMaterialPlugin {
                 pixels: texel.to_vec(),
             };
             images
-                .insert(&handle, texture(texel, format))
+                .insert(&handle, texture(texel, format, [false; 2]))
                 .expect("fallback texture handles are always valid");
         }
     }
 }
 
-/// A single-mip Bevy image with the sampling NIF textures use.
-pub(crate) fn texture(image: Rgba8Image, format: TextureFormat) -> Image {
+/// A single-mip Bevy image with the sampling NIF textures use. `wrap` repeats
+/// it across U and V.
+pub(crate) fn texture(image: Rgba8Image, format: TextureFormat, wrap: [bool; 2]) -> Image {
+    let [address_mode_u, address_mode_v] = wrap.map(|wrap| {
+        if wrap {
+            ImageAddressMode::Repeat
+        } else {
+            ImageAddressMode::ClampToEdge
+        }
+    });
     let mut texture = Image::new(
         Extent3d {
             width: image.width,
@@ -139,8 +237,8 @@ pub(crate) fn texture(image: Rgba8Image, format: TextureFormat) -> Image {
         RenderAssetUsages::RENDER_WORLD,
     );
     texture.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::ClampToEdge,
-        address_mode_v: ImageAddressMode::ClampToEdge,
+        address_mode_u,
+        address_mode_v,
         mag_filter: ImageFilterMode::Linear,
         min_filter: ImageFilterMode::Nearest,
         ..Default::default()

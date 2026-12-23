@@ -5,9 +5,9 @@ use std::collections::HashMap;
 
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
-use bevy::render::render_resource::TextureFormat;
+use bevy::render::render_resource::{BlendFactor, TextureFormat};
 
-use crate::materials::{texture, BethesdaMaterial};
+use crate::materials::{texture, BethesdaMaterial, Blend};
 use crate::textures::{decode_dds_rgba8, pack_orm, Rgba8Image};
 
 use crate::nif::{MatTextureSet, MaterialInfo};
@@ -27,8 +27,8 @@ pub struct NifMaterial {
     pub diffuse: Option<usize>,
     pub normal: Option<usize>,
     pub orm: Option<usize>,
-    /// Alpha mode requested by the NIF. [`BethesdaMaterial`] draws opaque.
-    pub alpha_mode: AlphaMode,
+    /// Everything but the textures, which [`NifModel::spawn`] fills in.
+    pub base: BethesdaMaterial,
 }
 
 /// A converted NIF: Bevy assets not yet added to a world. See
@@ -75,15 +75,15 @@ impl NifModel {
             .materials
             .iter()
             .map(|material| {
-                let default = BethesdaMaterial::default();
+                let base = material.base.clone();
                 let image = |index: Option<usize>, fallback: Handle<Image>| {
                     index.map_or(fallback, |i| images[i].clone())
                 };
                 materials.add(BethesdaMaterial {
-                    diffuse: image(material.diffuse, default.diffuse),
-                    normal: image(material.normal, default.normal),
-                    orm: image(material.orm, default.orm),
-                    ..default
+                    diffuse: image(material.diffuse, base.diffuse),
+                    normal: image(material.normal, base.normal),
+                    orm: image(material.orm, base.orm),
+                    ..base
                 })
             })
             .collect();
@@ -146,14 +146,19 @@ enum Role {
 struct Builder<'a> {
     files: &'a HashMap<String, Vec<u8>>,
     images: Vec<NifImage>,
-    cache: HashMap<(String, Role), Option<usize>>,
+    cache: HashMap<(String, Role, [bool; 2]), Option<usize>>,
     diagnostics: Vec<String>,
 }
 
 impl Builder<'_> {
-    fn texture(&mut self, path: &Option<String>, role: Role) -> Option<usize> {
+    fn texture(
+        &mut self,
+        path: &Option<String>,
+        role: Role,
+        wrap: [bool; 2],
+    ) -> Option<usize> {
         let path = path.as_ref()?;
-        let key = (crate::nif_model::normalize_path(path), role);
+        let key = (crate::nif_model::normalize_path(path), role, wrap);
         if let Some(cached) = self.cache.get(&key) {
             return *cached;
         }
@@ -169,7 +174,7 @@ impl Builder<'_> {
                         Role::Normal => TextureFormat::Rgba8Unorm,
                         Role::Albedo => TextureFormat::Rgba8UnormSrgb,
                     };
-                    Some(self.push_image(path.clone(), img, format))
+                    Some(self.push_image(path.clone(), img, format, wrap))
                 }
                 Err(e) => {
                     self.diagnostics
@@ -182,10 +187,16 @@ impl Builder<'_> {
         image
     }
 
-    fn push_image(&mut self, path: String, image: Rgba8Image, format: TextureFormat) -> usize {
+    fn push_image(
+        &mut self,
+        path: String,
+        image: Rgba8Image,
+        format: TextureFormat,
+        wrap: [bool; 2],
+    ) -> usize {
         self.images.push(NifImage {
             path,
-            image: texture(image, format),
+            image: texture(image, format, wrap),
         });
         self.images.len() - 1
     }
@@ -241,8 +252,8 @@ impl Builder<'_> {
 
     fn material(&mut self, info: &MaterialInfo) -> NifMaterial {
         let set = self.texture_set(info);
-        let diffuse = self.texture(&set.albedo, Role::Albedo);
-        let normal = self.texture(&set.normal, Role::Normal);
+        let diffuse = self.texture(&set.albedo, Role::Albedo, info.wrap);
+        let normal = self.texture(&set.normal, Role::Normal, info.wrap);
         let (ao, rough, metal) = (
             self.gray(&set.ao),
             self.gray(&set.rough),
@@ -250,26 +261,25 @@ impl Builder<'_> {
         );
         let orm = if ao.is_some() || rough.is_some() || metal.is_some() {
             let orm = pack_orm(ao.as_ref(), rough.as_ref(), metal.as_ref());
-            Some(self.push_image("ORM".to_string(), orm, TextureFormat::Rgba8Unorm))
+            Some(self.push_image(
+                "ORM".to_string(),
+                orm,
+                TextureFormat::Rgba8Unorm,
+                info.wrap,
+            ))
         } else {
             None
-        };
-        let alpha_mode = if info.alpha_blend {
-            AlphaMode::Blend
-        } else if info.alpha_test {
-            AlphaMode::Mask(info.alpha_threshold as f32 / 255.0)
-        } else {
-            AlphaMode::Opaque
         };
         let name = info
             .mat_path
             .clone()
             .or_else(|| info.diffuse.clone())
             .unwrap_or_else(|| "NIF Material".to_string());
-        if alpha_mode != AlphaMode::Opaque {
+        // Effects often start invisible and are faded in by an animation.
+        if info.alpha_blend && info.alpha == 0.0 {
             self.diagnostics.push(format!(
-                "material '{}' uses {:?}, drawn opaque",
-                name, alpha_mode
+                "material '{}' is fully transparent until animated",
+                name
             ));
         }
         NifMaterial {
@@ -277,8 +287,60 @@ impl Builder<'_> {
             diffuse,
             normal,
             orm,
-            alpha_mode,
+            base: base_material(info),
         }
+    }
+}
+
+fn base_material(info: &MaterialInfo) -> BethesdaMaterial {
+    let mut material = BethesdaMaterial {
+        alpha_threshold: if info.alpha_test {
+            info.alpha_threshold as f32 / 255.0
+        } else {
+            -1.0
+        },
+        vertex_alpha_weight: if info.vertex_alpha { 1.0 } else { 0.0 },
+        decal: info.decal,
+        ..default()
+    };
+    if info.alpha_blend {
+        material.base_color_factor.alpha = info.alpha;
+        material.blend = Some(Blend {
+            src: blend_factor(info.src_blend),
+            dst: blend_factor(info.dst_blend),
+            depth_write: info.depth_write,
+        });
+    }
+    if let Some(unlit) = &info.unlit {
+        let [r, g, b] = unlit.tint.map(|c| c.max(0.0).powf(SRGB_GAMMA));
+        material.base_color_factor = LinearRgba::new(r, g, b, material.base_color_factor.alpha);
+        material.unlit = 1.0;
+        material.vertex_color_weight = 1.0;
+        if let Some(f) = unlit.falloff {
+            material.falloff = Vec4::new(f.start, f.stop, f.start_opacity, f.stop_opacity);
+        }
+    }
+    material
+}
+
+/// Matches the vertex colour conversion in the shader.
+const SRGB_GAMMA: f32 = 2.2;
+
+/// See [`MaterialInfo::src_blend`].
+fn blend_factor(value: u8) -> BlendFactor {
+    match value {
+        0 => BlendFactor::One,
+        1 => BlendFactor::Zero,
+        2 => BlendFactor::Src,
+        3 => BlendFactor::OneMinusSrc,
+        4 => BlendFactor::Dst,
+        5 => BlendFactor::OneMinusDst,
+        6 => BlendFactor::SrcAlpha,
+        7 => BlendFactor::OneMinusSrcAlpha,
+        8 => BlendFactor::DstAlpha,
+        9 => BlendFactor::OneMinusDstAlpha,
+        10 => BlendFactor::SrcAlphaSaturated,
+        _ => BlendFactor::One,
     }
 }
 

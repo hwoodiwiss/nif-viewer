@@ -126,9 +126,15 @@ single configurable directional light plus constant ambient, Reinhard
 tone-mapped in the shader, with 4x MSAA and per-sample shading. Missing
 tangents are generated on the CPU from UVs, with handedness preserved.
 
-Known limitations: NIF alpha blend/test flags are kept in
-`NifMaterial::alpha_mode` but drawn opaque (each load reports a diagnostic);
-NIF vertex colours are preserved but not applied; NIF two-sided flags are not
+Transparency follows `NiAlphaProperty`: its blend factors and alpha test, with
+blended meshes drawn after the others, farthest first. Fallout 3-era unlit
+shaders (`BSShaderNoLightingProperty`) show their texture, vertex colour and
+emissive colour without lighting.
+
+Known limitations: blended meshes are sorted as a whole, so overlapping parts of
+one mesh can mix in the wrong order; materials that start with zero opacity stay
+invisible because animations are not played (each load reports a diagnostic);
+vertex colours are applied to unlit meshes only; NIF two-sided flags are not
 interpreted (all materials draw both faces).
 
 ### Regression tests

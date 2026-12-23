@@ -363,19 +363,40 @@ fn block_details(block: &Block) -> (Option<&str>, Value, Vec<i32>) {
                 refs,
             )
         }
-        Block::Shader { net, texture_set } => {
+        Block::Shader {
+            net,
+            texture_set,
+            flags,
+            clamp_mode,
+            effect,
+        } => {
             let mut refs = net_children(net);
             push_refs(&mut refs, &[*texture_set]);
-            (
-                Some(net.name.as_str()),
-                json!({
-                    "name": net.name,
-                    "textureSetRef": texture_set,
-                    "controllerRef": net.controller,
-                    "extraDataRefs": net.extra_data,
-                }),
-                refs,
-            )
+            let mut fields = json!({
+                "name": net.name,
+                "textureSetRef": texture_set,
+                "controllerRef": net.controller,
+                "extraDataRefs": net.extra_data,
+            });
+            if let Some([flags1, flags2]) = flags {
+                fields["shaderFlags1"] = json!(flags1);
+                fields["shaderFlags2"] = json!(flags2);
+            }
+            if let Some(clamp_mode) = clamp_mode {
+                fields["textureClampMode"] = json!(clamp_mode);
+            }
+            if let Some(effect) = effect {
+                fields["texture"] = json!(effect.texture);
+                if let Some(falloff) = effect.falloff {
+                    fields["falloff"] = json!({
+                        "start": falloff.start,
+                        "stop": falloff.stop,
+                        "startOpacity": falloff.start_opacity,
+                        "stopOpacity": falloff.stop_opacity,
+                    });
+                }
+            }
+            (Some(net.name.as_str()), fields, refs)
         }
         Block::TextureSet { textures } => (None, json!({ "textures": textures }), Vec::new()),
         Block::Alpha {

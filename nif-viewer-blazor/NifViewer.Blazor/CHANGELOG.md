@@ -1,6 +1,6 @@
 # NifViewer.Blazor changelog
 
-## Unreleased
+## 0.1.0-preview.14
 
 No C#, JavaScript or WASM API changes. Mostly for Fallout 3 and New Vegas files:
 
@@ -10,11 +10,18 @@ No C#, JavaScript or WASM API changes. Mostly for Fallout 3 and New Vegas files:
 - **Behaviour:** meshes marked as hidden, such as later damage stages, are no longer
   drawn unless the file has nothing else to show.
 - Meshes without a texture set, such as glows and beams, use the texture of their
-  `NiTexturingProperty`. They are still drawn opaque.
+  `NiTexturingProperty`.
+- **Behaviour:** transparency is drawn. Glass, hair, fences, foliage and decals use the
+  blending and cut-out settings of the file, for all games. They were drawn opaque before.
+- **Behaviour:** glows, beams, electricity and painted shadows from Fallout 3 and New Vegas
+  are drawn unlit in their own colours, where they were white or grey before.
+- **Behaviour:** textures repeat where the file asks for it, as on most walls, floors and
+  roofs. Their edge pixels were stretched before.
+- Effects that an animation fades in stay invisible, with a message in the load diagnostics.
 - The structure view decodes material, texturing, source texture, visibility, alpha and
   texture transform controller, bool and float interpolator and key, rigid body and
   convex collision blocks, and shows them below the block that uses them.
-- Material colours, animation and collision shapes are not drawn yet.
+- Colours of lit materials, animation and collision shapes are not drawn yet.
 
 ## 0.1.0-preview.13
 

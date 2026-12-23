@@ -14,8 +14,16 @@ import bevy_pbr::render::{
 
 struct BethesdaMaterial {
     base_color_factor: vec4<f32>,
+    // Cosines of the start and stop angles, then the opacity at each.
+    falloff: vec4<f32>,
     // 1.0 multiplies albedo by the vertex colour.
     vertex_color_weight: f32,
+    // 1.0 multiplies opacity by the vertex colour alpha.
+    vertex_alpha_weight: f32,
+    // Draw only above this opacity; negative draws everywhere.
+    alpha_threshold: f32,
+    // 1.0 ignores lights and tone mapping.
+    unlit: f32,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: BethesdaMaterial;
@@ -89,13 +97,42 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+// Opacity by the cosine of the viewing angle.
+fn falloff_opacity(cos_view: f32) -> f32 {
+    let f = material.falloff;
+    let range = f.x - f.y;
+    let t = clamp((cos_view - f.y) / select(range, 1e-4, abs(range) < 1e-4), 0.0, 1.0);
+    return mix(f.w, f.z, t * t * (3.0 - 2.0 * t));
+}
+
 @fragment
 fn fragment(in: Varyings) -> @location(0) vec4<f32> {
-    let vertex_color = mix(vec4<f32>(1.0), in.color, material.vertex_color_weight);
-    let albedo_sample =
-        textureSample(t_diffuse, s_diffuse, in.uv) * material.base_color_factor * vertex_color;
+    let vertex_color = mix(
+        vec4<f32>(1.0),
+        in.color,
+        vec4<f32>(vec3<f32>(material.vertex_color_weight), material.vertex_alpha_weight),
+    );
+    let diffuse = textureSample(t_diffuse, s_diffuse, in.uv);
+    let albedo_sample = diffuse * material.base_color_factor * vertex_color;
     let normal_sample = textureSample(t_normal, s_normal, in.uv);
     let orm = textureSample(t_orm, s_orm, in.uv);
+
+    var alpha = albedo_sample.a;
+    if (material.unlit > 0.5) {
+        alpha *= falloff_opacity(abs(in.tangent_view.z) / max(length(in.tangent_view), 1e-6));
+    }
+    if (alpha <= material.alpha_threshold) {
+        discard;
+    }
+    // Texture alpha of a mesh that is not blended must not reach the canvas.
+    @if(!BLENDED) {
+        alpha = 1.0;
+    }
+    if (material.unlit > 0.5) {
+        // The games multiply sRGB values, so the vertex colour is converted.
+        let tint = pow(max(vertex_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+        return vec4<f32>(diffuse.rgb * material.base_color_factor.rgb * tint, alpha);
+    }
 
     let albedo = albedo_sample.rgb;
     let ao = orm.r;
@@ -134,5 +171,5 @@ fn fragment(in: Varyings) -> @location(0) vec4<f32> {
     }
 
     let color = direct + lights.ambient_color.rgb * albedo * ao;
-    return vec4<f32>(color / (color + vec3<f32>(1.0)), albedo_sample.a);
+    return vec4<f32>(color / (color + vec3<f32>(1.0)), alpha);
 }

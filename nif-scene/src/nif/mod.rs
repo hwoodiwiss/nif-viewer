@@ -38,19 +38,79 @@ pub enum Geometry {
     },
 }
 
-#[derive(Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MaterialInfo {
     /// Starfield `.mat` path (from shader property Name), normalized
     /// lowercase, forward slashes.
     pub mat_path: Option<String>,
-    /// Texture set slot 0, or the base map of a Fallout 3-era
-    /// `NiTexturingProperty` when there is no texture set.
+    /// Texture set slot 0, the texture of an unlit shader, or the base map of
+    /// a Fallout 3-era `NiTexturingProperty` when there is neither.
     pub diffuse: Option<String>,
     /// Slot 1.
     pub normal: Option<String>,
+    /// Repeat the textures outside 0 to 1 across (U) and down (V), instead of
+    /// stretching their edges.
+    pub wrap: [bool; 2],
     pub alpha_blend: bool,
+    /// `AlphaFunction` values of the `NiAlphaProperty`: 0 one, 1 zero,
+    /// 2 source colour, 3 inverse source colour, 4 destination colour,
+    /// 5 inverse destination colour, 6 source alpha, 7 inverse source alpha,
+    /// 8 destination alpha, 9 inverse destination alpha, 10 saturated alpha.
+    pub src_blend: u8,
+    pub dst_blend: u8,
+    /// Draw only where alpha is above `alpha_threshold`.
     pub alpha_test: bool,
     pub alpha_threshold: u8,
+    /// Opacity from a Fallout 3-era `NiMaterialProperty`, for blended meshes.
+    pub alpha: f32,
+    /// Vertex colour alpha is opacity.
+    pub vertex_alpha: bool,
+    /// Whether a blended mesh hides what is drawn behind it later.
+    pub depth_write: bool,
+    /// Lies on another surface and must win against it.
+    pub decal: bool,
+    /// Set for unlit meshes such as glows, beams and painted shadows.
+    pub unlit: Option<Unlit>,
+}
+
+impl Default for MaterialInfo {
+    fn default() -> Self {
+        Self {
+            mat_path: None,
+            diffuse: None,
+            normal: None,
+            wrap: [true; 2],
+            alpha_blend: false,
+            src_blend: 6,
+            dst_blend: 7,
+            alpha_test: false,
+            alpha_threshold: 0,
+            alpha: 1.0,
+            vertex_alpha: false,
+            depth_write: false,
+            decal: false,
+            unlit: None,
+        }
+    }
+}
+
+/// Appearance of a mesh that ignores lights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unlit {
+    /// Multiplies the texture and vertex colour, all in sRGB space.
+    pub tint: [f32; 3],
+    /// Opacity by viewing angle.
+    pub falloff: Option<Falloff>,
+}
+
+/// Opacity goes from `start_opacity` to `stop_opacity` as the cosine of the
+/// angle between the view and the normal goes from `start` to `stop`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Falloff {
+    pub start: f32,
+    pub stop: f32,
+    pub start_opacity: f32,
+    pub stop_opacity: f32,
 }
 
 /// Parse a NIF file into a flattened scene.

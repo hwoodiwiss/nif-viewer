@@ -2,6 +2,7 @@
 //! `NIF_VIEWER_REQUIRE_GPU` is set.
 #![cfg(not(target_arch = "wasm32"))]
 
+use nif_scene::materials::Blend;
 use nif_scene::nif_model::BuiltMesh;
 use nif_scene::nif_scene::{NifImage, NifMaterial};
 use nif_scene::{BethesdaMaterial, NifModel};
@@ -9,7 +10,9 @@ use nif_viewer_bevy::bevy::asset::RenderAssetUsages;
 use nif_viewer_bevy::bevy::camera::primitives::Aabb;
 use nif_viewer_bevy::bevy::mesh::{Indices, PrimitiveTopology};
 use nif_viewer_bevy::bevy::prelude::*;
-use nif_viewer_bevy::bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use nif_viewer_bevy::bevy::render::render_resource::{
+    BlendFactor, Extent3d, TextureDimension, TextureFormat,
+};
 use nif_viewer_bevy::headless::HeadlessViewer;
 use nif_viewer_bevy::{LightSettings, LoadTicket, ViewerEvent};
 
@@ -148,4 +151,122 @@ fn a_model_the_gpu_cannot_hold_fails_and_keeps_the_previous_one() {
     let image = viewer.capture().unwrap();
     let [r, _, b, _] = image.pixel(16, 16);
     assert!(r > b + 100, "{:?}", image.pixel(16, 16));
+}
+
+/// Unlit quads at the given depths, drawn over each other. Returns the centre.
+fn layers(viewer: &mut HeadlessViewer, layers: &[([u8; 4], f32, BethesdaMaterial)]) -> [u8; 4] {
+    let mut model = quad([0; 4], 1);
+    model.meshes.clear();
+    model.images.clear();
+    model.materials.clear();
+    for (index, (colour, z, base)) in layers.iter().enumerate() {
+        let mut layer = quad(*colour, 1);
+        let mut mesh = layer.meshes.remove(0);
+        mesh.mesh.translate_by(Vec3::Z * *z);
+        mesh.material = index;
+        model.meshes.push(mesh);
+        model.images.append(&mut layer.images);
+        model.materials.push(NifMaterial {
+            diffuse: Some(index),
+            base: BethesdaMaterial {
+                unlit: 1.0,
+                ..base.clone()
+            },
+            ..Default::default()
+        });
+    }
+    let ticket = viewer.handle().replace_scene(model, true);
+    wait_drawn(viewer, ticket);
+    viewer.capture().unwrap().pixel(16, 16)
+}
+
+fn blended(src: BlendFactor, dst: BlendFactor, depth_write: bool) -> BethesdaMaterial {
+    BethesdaMaterial {
+        blend: Some(Blend {
+            src,
+            dst,
+            depth_write,
+        }),
+        ..Default::default()
+    }
+}
+
+#[track_caller]
+fn assert_near(actual: [u8; 4], expected: [u8; 4]) {
+    let near = actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 3);
+    assert!(near, "{actual:?}, expected {expected:?}");
+}
+
+#[test]
+fn materials_blend_with_what_is_behind() {
+    use BlendFactor::{One, OneMinusSrcAlpha, Src, SrcAlpha, Zero};
+    let Some(mut viewer) = viewer() else {
+        return;
+    };
+    let v = &mut viewer;
+    let opaque = BethesdaMaterial::default();
+    let red = ([255, 0, 0, 255], 0.0, opaque.clone());
+    let over = |colour, material| [(colour, 0.1, material), red.clone()];
+
+    let add = blended(SrcAlpha, One, false);
+    assert_near(
+        layers(v, &over([0, 255, 0, 255], add.clone())),
+        [255, 255, 0, 255],
+    );
+    assert_near(layers(v, &over([0, 255, 0, 0], add)), [255, 0, 0, 255]);
+    let multiply = blended(Zero, Src, false);
+    assert_near(
+        layers(v, &over([128, 255, 255, 255], multiply)),
+        [128, 0, 0, 255],
+    );
+
+    // Half-transparent green in front of blue, listed nearest first: only
+    // back-to-front drawing gives this mix. 188 is half brightness in sRGB.
+    let glass = blended(SrcAlpha, OneMinusSrcAlpha, true);
+    let sorted = [
+        ([0, 255, 0, 128], 0.2, glass.clone()),
+        ([0, 0, 255, 255], 0.1, glass),
+        red.clone(),
+    ];
+    assert_near(layers(v, &sorted), [0, 188, 188, 255]);
+}
+
+#[test]
+fn alpha_tested_and_decal_materials_draw_in_the_right_places() {
+    let Some(mut viewer) = viewer() else {
+        return;
+    };
+    let v = &mut viewer;
+    let red = ([255, 0, 0, 255], 0.0, BethesdaMaterial::default());
+    let cutout = BethesdaMaterial {
+        alpha_threshold: 0.5,
+        ..Default::default()
+    };
+    for (alpha, expected) in [(100, [255, 0, 0, 255]), (200, [0, 255, 0, 255])] {
+        let front = ([0, 255, 0, alpha], 0.1, cutout.clone());
+        assert_near(layers(v, &[front, red.clone()]), expected);
+    }
+    let decal = BethesdaMaterial {
+        decal: true,
+        ..blended(BlendFactor::One, BlendFactor::Zero, false)
+    };
+    let decal = ([0, 255, 0, 255], 0.0, decal);
+    assert_near(layers(v, &[decal, red]), [0, 255, 0, 255]);
+}
+
+#[test]
+fn opacity_can_depend_on_the_viewing_angle() {
+    let Some(mut viewer) = viewer() else {
+        return;
+    };
+    // Seen face on, so only the start opacity counts.
+    let facing = |start: f32, stop: f32| BethesdaMaterial {
+        falloff: Vec4::new(0.9, 0.1, start, stop),
+        ..blended(BlendFactor::SrcAlpha, BlendFactor::One, false)
+    };
+    let white = [255; 4];
+    let shown = layers(&mut viewer, &[(white, 0.0, facing(1.0, 0.0))]);
+    assert_near(shown, [255; 4]);
+    let hidden = layers(&mut viewer, &[(white, 0.0, facing(0.0, 1.0))]);
+    assert_near(hidden, [0, 0, 0, 255]);
 }

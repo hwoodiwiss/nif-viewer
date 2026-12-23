@@ -28,20 +28,6 @@ pub struct BuiltModel {
     pub bounds: Aabb,
 }
 
-/// Key used to deduplicate materials across mesh instances. Includes every
-/// field that affects rendering.
-fn material_key(m: &MaterialInfo) -> String {
-    format!(
-        "{}|{}|{}|{}|{}|{}",
-        m.mat_path.as_deref().unwrap_or(""),
-        m.diffuse.as_deref().unwrap_or(""),
-        m.normal.as_deref().unwrap_or(""),
-        m.alpha_blend,
-        m.alpha_test,
-        m.alpha_threshold
-    )
-}
-
 /// Rotate a Z-up vector into the renderer's Y-up space (-90 degrees about X).
 fn z_up_to_y_up(v: [f32; 3]) -> [f32; 3] {
     [v[0], v[2], -v[1]]
@@ -173,7 +159,8 @@ pub fn build_model(scene: &NifScene) -> anyhow::Result<BuiltModel> {
             max = max.max(p.into());
         }
 
-        let key = material_key(&instance.material);
+        // Every field affects rendering, so meshes only share exact matches.
+        let key = format!("{:?}", instance.material);
         let material = *material_index.entry(key).or_insert_with(|| {
             materials.push(instance.material.clone());
             materials.len() - 1

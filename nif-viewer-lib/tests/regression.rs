@@ -325,3 +325,46 @@ fn light_from_behind_leaves_ambient_only() {
     assert_pixel(&dark, 32, 32, BACKLIT_CENTRE, TOLERANCE);
     assert!(dark.pixel(32, 32)[0] + 30 < lit.pixel(32, 32)[0]);
 }
+
+#[test]
+fn repeating_textures_tile_and_clamped_ones_stretch() {
+    // Red left half, green right half.
+    let mut dds = solid_dds([255, 0, 0, 255], 4);
+    for texel in 0..16 {
+        if texel % 4 >= 2 {
+            dds[128 + texel * 4..][..4].copy_from_slice(&[0, 255, 0, 255]);
+        }
+    }
+    let files = HashMap::from([("textures/test.dds".to_string(), dds)]);
+    let mut clamped = quad_nif();
+    // Move every U one texture to the right.
+    let uvs: Vec<u8> = [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let moved: Vec<u8> = [1.0f32, 0.0, 2.0, 0.0, 1.0, 1.0, 2.0, 1.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let find = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).position(|w| w == part);
+    let at = find(&clamped, &uvs).unwrap();
+    clamped[at..at + moved.len()].copy_from_slice(&moved);
+    // The clamp mode comes right before the texture set ref, 3, in the shader.
+    let mut shader = vec![0; 22];
+    shader.extend(3u32.to_le_bytes());
+    let mut repeating = clamped.clone();
+    let at = find(&repeating, &shader).unwrap();
+    repeating[at + 18] = 3;
+
+    for (nif, left_is_red) in [(&clamped, false), (&repeating, true)] {
+        let image =
+            render_nif_offscreen(nif, &files, 64, 64, RegressionLight::default()).unwrap();
+        let Some(image) = image else {
+            return;
+        };
+        let [r, g, _, _] = image.pixel(20, 32);
+        assert_eq!(r > g, left_is_red, "left {:?}", image.pixel(20, 32));
+        let [r, g, _, _] = image.pixel(44, 32);
+        assert!(g > r, "right {:?}", image.pixel(44, 32));
+    }
+}
