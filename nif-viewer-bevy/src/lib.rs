@@ -6,11 +6,14 @@
 //! their own Bevy app can add [`ViewerPlugin`] after `DefaultPlugins`.
 
 mod first_frame;
+mod gamepad;
 mod handle;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
 mod light;
+mod lightbox;
 mod navigation;
+mod panel;
 
 use bevy::app::PluginGroupBuilder;
 use bevy::asset::AssetMetaCheck;
@@ -30,7 +33,9 @@ use nif_scene::{BethesdaMaterial, BethesdaMaterialPlugin, NifModel};
 pub use bevy;
 pub use handle::{LoadTicket, ViewerEvent, ViewerHandle, ViewerState};
 pub use light::LightSettings;
+pub use lightbox::Lightbox;
 pub use navigation::{NavigationCamera, NavigationMode};
+pub use panel::{ControlPanelPlugin, PanelVisible};
 
 use first_frame::{AwaitedModel, FirstFramePlugin};
 use handle::PendingScene;
@@ -59,22 +64,25 @@ impl Plugin for ViewerPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(self.handle.clone())
             .insert_resource(self.light)
+            .init_resource::<Lightbox>()
             .insert_resource(ViewerTarget(self.target.clone()))
             .insert_resource(ClearColor(Color::BLACK))
             .insert_resource(RenderErrorHandler(stop_on_render_error))
             .add_message::<SaveScreenshot>()
             .add_plugins((BethesdaMaterialPlugin, FirstFramePlugin))
-            .add_systems(Startup, setup)
+            .add_systems(Startup, (setup, lightbox::setup_lightbox))
             .add_systems(
                 Update,
                 (
                     update_state,
                     (screenshot_key, save_screenshot).chain(),
                     apply_commands,
+                    lightbox_key,
                     light::update_light,
                     navigation::release_buttons_on_focus_loss,
                     navigation::navigate_camera,
                     navigation::move_model,
+                    lightbox::update_lightbox,
                 )
                     .chain(),
             );
@@ -121,6 +129,16 @@ fn stop_on_render_error(
             _ => ViewerState::Failed(description),
         });
     RenderErrorPolicy::StopRendering
+}
+
+fn lightbox_key(
+    keys: Res<ButtonInput<KeyCode>>,
+    pads: gamepad::Gamepads,
+    mut lightbox: ResMut<Lightbox>,
+) {
+    if keys.just_pressed(KeyCode::KeyB) || pads.just_pressed(gamepad::LIGHTBOX) {
+        lightbox.0 = !lightbox.0;
+    }
 }
 
 fn screenshot_key(keys: Res<ButtonInput<KeyCode>>, mut save: MessageWriter<SaveScreenshot>) {
@@ -188,6 +206,8 @@ fn apply_commands(
     handle: Res<ViewerHandle>,
     mut displayed: DisplayedModel,
     mut light: ResMut<LightSettings>,
+    mut lightbox: ResMut<Lightbox>,
+    panel: Option<ResMut<PanelVisible>>,
     mut camera: Single<(&mut NavigationCamera, &mut Transform)>,
 ) {
     let queued = handle.take_commands();
@@ -232,6 +252,12 @@ fn apply_commands(
     if let Some(settings) = queued.light {
         *light = settings;
     }
+    if let Some(shown) = queued.lightbox {
+        lightbox.0 = shown;
+    }
+    if let (Some(visible), Some(mut panel)) = (queued.panel_visible, panel) {
+        panel.0 = visible;
+    }
 }
 
 /// Windows on ARM64 uses DX12 only because its Vulkan drivers have been
@@ -273,14 +299,15 @@ pub async fn check_adapter() -> Result<(), String> {
         .map_err(|e| format!("no suitable GPU adapter: {e}"))
 }
 
-/// A Bevy app showing the viewer in `window`. Call [`check_adapter`] first.
-pub fn viewer_app(window: Window, viewer: ViewerPlugin) -> App {
+/// A Bevy app showing the viewer and its control panel in `window`. Call
+/// [`check_adapter`] first.
+pub fn viewer_app(window: Window, viewer: ViewerPlugin, panel: ControlPanelPlugin) -> App {
     let mut app = App::new();
     app.add_plugins(default_plugins().set(WindowPlugin {
         primary_window: Some(window),
         ..default()
     }))
     .insert_resource(WinitSettings::continuous())
-    .add_plugins(viewer);
+    .add_plugins((viewer, panel));
     app
 }

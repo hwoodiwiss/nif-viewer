@@ -6,7 +6,9 @@ use std::collections::HashMap;
 
 use nif_viewer_bevy::bevy::prelude::{Last, MessageReader, Res, Window};
 use nif_viewer_bevy::bevy::window::WindowResized;
-use nif_viewer_bevy::{LightSettings, ViewerEvent, ViewerHandle, ViewerPlugin, ViewerState};
+use nif_viewer_bevy::{
+    ControlPanelPlugin, LightSettings, ViewerEvent, ViewerHandle, ViewerPlugin, ViewerState,
+};
 use wasm_bindgen::prelude::*;
 
 use nif_scene::load_session;
@@ -153,6 +155,8 @@ async fn start(canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
             handle: handle.clone(),
             ..Default::default()
         },
+        // Pages often have their own controls; they opt in to these.
+        ControlPanelPlugin { visible: false },
     )
     .add_systems(Last, (record_events_system, release_canvas_size))
     .run();
@@ -280,6 +284,19 @@ pub fn viewer_status() -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 pub fn set_camera_speed(speed: f32) {
     handle().set_camera_speed(speed);
+}
+
+/// Show or hide the control panel drawn on the canvas (hidden by default).
+/// The U key also toggles it.
+#[wasm_bindgen]
+pub fn set_controls_visible(visible: bool) {
+    handle().set_panel_visible(visible);
+}
+
+/// Show or hide a white light box around the model. The B key also toggles it.
+#[wasm_bindgen]
+pub fn set_lightbox(shown: bool) {
+    handle().set_lightbox(shown);
 }
 
 /// Configure the directional light (applied on the next frame). `r,g,b` are

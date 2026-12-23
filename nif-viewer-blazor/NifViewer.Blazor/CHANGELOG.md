@@ -1,5 +1,41 @@
 # NifViewer.Blazor changelog
 
+## 0.1.0-preview.13
+
+- **Breaking:** removed the `NifViewerControls` component. Use the control panel
+  drawn by the viewer instead: remove `<NifViewerControls ... />` and call
+  `SetControlsVisibleAsync(true)` on the canvas component, or let users press U.
+- The control panel now also has an ambient light slider.
+- The light box is larger, and centred on the model instead of standing it on the floor.
+- Added game controller support for moving the camera and turning the model. See the
+  README for the buttons.
+
+| API | Kind |
+|---|---|
+| `NifViewerControls` | Removed |
+
+## 0.1.0-preview.12
+
+- Added an optional control panel on the canvas for speed, light colour,
+  intensity, direction and auto-orbit. Hidden by default; the U key toggles it.
+- Added an optional white light box around the model. The B key toggles it.
+- The WASM module is larger again: 26.2 MB, about 6.2 MB with Brotli; previously 15.2 MB and 3.5 MB.
+  As before, it is only downloaded when a viewer is first used.
+- `NifViewerCanvas` shows download and startup progress, and the error if the
+  viewer cannot start and `OnInitializationFailed` is not set. Disable with
+  `ShowLoadingStatus="false"`.
+- **Behaviour:** the canvas is now inside a `div`, and `Style` applies to that
+  `div`. `Id` is still the canvas id.
+
+| API | Kind |
+|---|---|
+| `NifViewerCanvas` / `NifViewerInterop`: `SetControlsVisibleAsync(bool)`, `SetLightboxAsync(bool)` | Added |
+| `NifViewerCanvas`: `ShowLoadingStatus`, `LoadingContent` | Added |
+| `NifViewerInterop.InitializeAsync(IProgress<NifViewerDownloadProgress>?)`, `NifViewerDownloadProgress` | Added |
+| JS module: `setControlsVisible`, `setLightbox` | Added |
+| JS module: `init` takes an optional progress object | Changed |
+| WASM: `set_controls_visible`, `set_lightbox` | Added |
+
 ## 0.1.0-preview.11
 
 No C#, JavaScript or WASM API changes.

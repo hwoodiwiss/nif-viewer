@@ -53,17 +53,7 @@ await _viewer.SetCameraSpeedAsync(2.0f);
 await _viewer.SetLightAsync(new NifLightSettings { Intensity = 8f, Ambient = 0.25f, AutoOrbit = true });
 ```
 
-Or drop in the ready-made control bar (camera speed, light colour,
-azimuth/elevation, intensity, ambient, auto-orbit — defaults match the
-renderer's):
-
-```razor
-<NifViewerCanvas @ref="_viewer" />
-<NifViewerControls Viewer="_viewer" />
-```
-
-Moving the azimuth or elevation slider turns auto-orbit off, matching the
-standalone webapp's behaviour.
+Or show the viewer's own controls; see [On-screen controls](#on-screen-controls).
 
 ## Mouse and keyboard
 
@@ -80,10 +70,65 @@ Click the canvas to give it keyboard focus.
 | Switch between Fly and Orbit | | O |
 | Frame the model | | F |
 | Reset the camera and model | | Home |
+| Show / hide the light box | Control panel | B |
+| Show / hide the control panel | | U |
 | Screenshot | | Backspace |
 
 In Fly mode (the default) the camera moves freely; in Orbit mode it turns
 around the point it is looking at. Keys refer to positions on a US keyboard.
+
+### Controller
+
+Connect a standard controller; browsers report it once a button is pressed.
+
+| Input | Action |
+|---|---|
+| Left stick | Move the camera |
+| Right stick | Look around |
+| Left / right trigger | Move down / up |
+| Hold a shoulder button + right stick | Rotate the model |
+| A (Xbox) / Cross | Frame the model |
+| B / Circle | Reset the camera and model |
+| X / Square | Show / hide the light box |
+| Y / Triangle | Switch between Fly and Orbit |
+
+The control panel needs a mouse or keyboard.
+
+## On-screen controls
+
+The viewer can draw its own control panel on the canvas, for speed, light and
+the light box. It is hidden by default:
+
+```csharp
+await _viewer.SetControlsVisibleAsync(true);
+await _viewer.SetLightboxAsync(true); // also available without the panel
+```
+
+Moving the azimuth or elevation slider turns auto-orbit off.
+
+## Download and loading status
+
+The viewer (about 26 MB, or 6 MB with Brotli) is not part of the app's initial
+download. It is fetched when the first `NifViewerCanvas` appears or
+`NifViewerInterop` is first used, and shared by later uses.
+
+Until the viewer has started, `NifViewerCanvas` shows a progress bar. The bar fills
+only if the server sends the file uncompressed; for compressed downloads browsers
+cannot tell the full size, so it shows just the amount received.
+Turn it off with `ShowLoadingStatus="false"`, or supply your own:
+
+```razor
+<NifViewerCanvas>
+    <LoadingContent Context="progress">
+        @(progress.IsComplete ? "Starting" : $"{progress.BytesReceived / 1e6:0.0} MB")
+    </LoadingContent>
+</NifViewerCanvas>
+```
+
+The default styling needs the app's `{AssemblyName}.styles.css`, which Blazor
+templates link by default. To download ahead of time, call
+`NifViewerInterop.InitializeAsync()`; it also accepts an
+`IProgress<NifViewerDownloadProgress>`.
 
 ## Readiness and load status
 

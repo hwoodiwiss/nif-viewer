@@ -1,19 +1,26 @@
-//! Mouse and keyboard control of the camera and the displayed model.
+//! Mouse, keyboard and controller control of the camera and the displayed model.
 //!
 //! See the README for the bindings. Keys are physical positions, so WASD
 //! works on any layout.
 
 use std::f32::consts::FRAC_PI_2;
 
+use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::input_focus::InputFocus;
+use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::window::WindowFocused;
+
+use crate::gamepad::{self, Gamepads};
+use crate::panel::ControlPanel;
 
 /// Radians per logical pixel.
 const LOOK_SENSITIVITY: f32 = 0.003;
 const MODEL_SENSITIVITY: f32 = 0.01;
 /// Radians per second.
 const KEY_TURN_SPEED: f32 = 1.5;
+const STICK_TURN_SPEED: f32 = 2.5;
 const BOOST: f32 = 4.0;
 const PRECISION: f32 = 0.2;
 const MAX_PITCH: f32 = FRAC_PI_2 - 0.01;
@@ -34,6 +41,7 @@ pub struct NavigationCamera {
     pub target: Vec3,
     pub mode: NavigationMode,
     speed: f32,
+    default_speed: f32,
     /// Eye and target restored by the Home key.
     home: Option<(Vec3, Vec3)>,
 }
@@ -44,6 +52,7 @@ impl NavigationCamera {
             target,
             mode: NavigationMode::default(),
             speed: speed.max(1e-6),
+            default_speed: speed.max(1e-6),
             home: None,
         }
     }
@@ -51,6 +60,11 @@ impl NavigationCamera {
     /// World units per 1/60 second.
     pub fn speed(&self) -> f32 {
         self.speed
+    }
+
+    /// Speed chosen for the current model.
+    pub fn default_speed(&self) -> f32 {
+        self.default_speed
     }
 
     pub fn set_speed(&mut self, speed: f32) {
@@ -64,6 +78,7 @@ impl NavigationCamera {
         self.look(transform, eye, center);
         self.home = Some((eye, center));
         self.set_speed(radius / 50.0);
+        self.default_speed = self.speed;
     }
 
     fn look(&mut self, transform: &mut Transform, eye: Vec3, target: Vec3) {
@@ -128,6 +143,46 @@ fn step(
     }
 }
 
+/// Mouse and keyboard input meant for the scene rather than the panel.
+#[derive(SystemParam)]
+pub(crate) struct SceneInput<'w, 's> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    buttons: Res<'w, ButtonInput<MouseButton>>,
+    moved: MessageReader<'w, 's, CursorMoved>,
+    panel: Query<'w, 's, &'static Hovered, With<ControlPanel>>,
+    focus: Option<Res<'w, InputFocus>>,
+    widgets: Query<'w, 's, (), With<Node>>,
+    /// The buttons now held were first pressed on the panel.
+    panel_drag: Local<'s, bool>,
+}
+
+impl SceneInput<'_, '_> {
+    fn over_panel(&self) -> bool {
+        self.panel.iter().any(Hovered::get)
+    }
+
+    /// Logical pixels the cursor moved this frame, +Y down. Call once per
+    /// frame, before `held`.
+    fn cursor_delta(&mut self) -> Vec2 {
+        if self.buttons.get_just_pressed().count() == self.buttons.get_pressed().count() {
+            *self.panel_drag = self.over_panel();
+        }
+        self.moved.read().filter_map(|event| event.delta).sum()
+    }
+
+    fn held(&self, button: MouseButton) -> bool {
+        !*self.panel_drag && self.buttons.pressed(button)
+    }
+
+    /// Keys a focused widget uses itself: arrows, Home and Space.
+    fn widget_has_keys(&self) -> bool {
+        self.focus
+            .as_ref()
+            .and_then(|focus| focus.get())
+            .is_some_and(|entity| self.widgets.contains(entity))
+    }
+}
+
 /// `positive` minus `negative`, as 1, 0 or -1.
 fn axis(keys: &ButtonInput<KeyCode>, positive: &[KeyCode], negative: &[KeyCode]) -> f32 {
     let pressed = |codes: &[KeyCode]| f32::from(u8::from(keys.any_pressed(codes.iter().copied())));
@@ -136,11 +191,6 @@ fn axis(keys: &ButtonInput<KeyCode>, positive: &[KeyCode], negative: &[KeyCode])
 
 fn shift(keys: &ButtonInput<KeyCode>) -> bool {
     keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
-}
-
-/// Logical pixels the cursor moved this frame, +Y down.
-fn cursor_delta(moved: &mut MessageReader<CursorMoved>) -> Vec2 {
-    moved.read().filter_map(|event| event.delta).sum()
 }
 
 /// The release of a button held while the window loses focus is never seen.
@@ -154,15 +204,17 @@ pub(crate) fn release_buttons_on_focus_loss(
 }
 
 pub(crate) fn navigate_camera(
-    keys: Res<ButtonInput<KeyCode>>,
-    buttons: Res<ButtonInput<MouseButton>>,
+    mut scene: SceneInput,
+    pads: Gamepads,
     scroll: Res<AccumulatedMouseScroll>,
-    mut moved: MessageReader<CursorMoved>,
     time: Res<Time>,
     model: Option<Single<(&ModelBounds, &Transform), Without<NavigationCamera>>>,
     mut camera: Single<(&mut NavigationCamera, &mut Transform, &mut Projection)>,
 ) {
     let (camera, transform, projection) = &mut *camera;
+    let delta = scene.cursor_delta();
+    let keys = &scene.keys;
+    let widget_has_keys = scene.widget_has_keys();
     let (center, radius) = model.map_or((camera.target, 1.0), |model| {
         let (bounds, transform) = *model;
         (transform.transform_point(bounds.center), bounds.radius)
@@ -175,19 +227,19 @@ pub(crate) fn navigate_camera(
             log::info!("camera speed: {}", camera.speed());
         }
     }
-    if keys.just_pressed(KeyCode::KeyO) {
+    if keys.just_pressed(KeyCode::KeyO) || pads.just_pressed(gamepad::MODE) {
         camera.mode = match camera.mode {
             NavigationMode::Fly => NavigationMode::Orbit,
             NavigationMode::Orbit => NavigationMode::Fly,
         };
         log::info!("camera mode: {:?}", camera.mode);
     }
-    if keys.just_pressed(KeyCode::Home) {
+    if (keys.just_pressed(KeyCode::Home) && !widget_has_keys) || pads.just_pressed(gamepad::RESET) {
         if let Some((eye, target)) = camera.home {
             camera.look(transform, eye, target);
         }
     }
-    if keys.just_pressed(KeyCode::KeyF) {
+    if keys.just_pressed(KeyCode::KeyF) || pads.just_pressed(gamepad::FRAME) {
         if let Projection::Perspective(perspective) = &**projection {
             let vertical = perspective.fov * 0.5;
             let horizontal = (vertical.tan() * perspective.aspect_ratio.max(0.01)).atan();
@@ -198,38 +250,46 @@ pub(crate) fn navigate_camera(
     }
 
     let dt = time.delta_secs().min(0.05);
-    let mut look = Vec2::new(
-        axis(&keys, &[KeyCode::ArrowRight], &[KeyCode::ArrowLeft]),
-        axis(&keys, &[KeyCode::ArrowUp], &[KeyCode::ArrowDown]),
-    ) * KEY_TURN_SPEED
-        * dt;
-    let delta = cursor_delta(&mut moved);
-    if buttons.pressed(MouseButton::Right) {
+    let mut look = pads.look() * STICK_TURN_SPEED * dt;
+    if !widget_has_keys {
+        look += Vec2::new(
+            axis(keys, &[KeyCode::ArrowRight], &[KeyCode::ArrowLeft]),
+            axis(keys, &[KeyCode::ArrowUp], &[KeyCode::ArrowDown]),
+        ) * KEY_TURN_SPEED
+            * dt;
+    }
+    if scene.held(MouseButton::Right) {
         look += Vec2::new(delta.x, -delta.y) * LOOK_SENSITIVITY;
     }
     let factor = if keys.pressed(KeyCode::KeyC) {
         PRECISION
-    } else if shift(&keys) {
+    } else if shift(keys) {
         BOOST
     } else {
         1.0
     };
+    let up: &[KeyCode] = if widget_has_keys {
+        &[KeyCode::KeyE]
+    } else {
+        &[KeyCode::KeyE, KeyCode::Space]
+    };
+    let wheel = match scroll.unit {
+        _ if scene.over_panel() => 0.0,
+        MouseScrollUnit::Line => scroll.delta.y,
+        MouseScrollUnit::Pixel => scroll.delta.y / 100.0,
+    };
     let input = CameraInput {
         movement: Vec3::new(
-            axis(&keys, &[KeyCode::KeyD], &[KeyCode::KeyA]),
+            axis(keys, &[KeyCode::KeyD], &[KeyCode::KeyA]),
             axis(
-                &keys,
-                &[KeyCode::KeyE, KeyCode::Space],
+                keys,
+                up,
                 &[KeyCode::KeyQ, KeyCode::ControlLeft, KeyCode::ControlRight],
             ),
-            axis(&keys, &[KeyCode::KeyW], &[KeyCode::KeyS]),
-        ),
+            axis(keys, &[KeyCode::KeyW], &[KeyCode::KeyS]),
+        ) + pads.movement(),
         look,
-        wheel: match scroll.unit {
-            MouseScrollUnit::Line => scroll.delta.y,
-            MouseScrollUnit::Pixel => scroll.delta.y / 100.0,
-        }
-        .clamp(-20.0, 20.0),
+        wheel: wheel.clamp(-20.0, 20.0),
         factor,
     };
     step(camera, transform, input, radius, dt);
@@ -258,40 +318,43 @@ fn units_per_pixel(camera: &Transform, point: Vec3, fov: f32, viewport_height: f
 }
 
 pub(crate) fn move_model(
-    keys: Res<ButtonInput<KeyCode>>,
-    buttons: Res<ButtonInput<MouseButton>>,
-    mut moved: MessageReader<CursorMoved>,
+    mut scene: SceneInput,
+    pads: Gamepads,
     time: Res<Time>,
     camera: Single<(&NavigationCamera, &Transform, &Projection, &Camera)>,
     model: Option<Single<(&ModelBounds, &mut Transform), Without<NavigationCamera>>>,
 ) {
-    let delta = cursor_delta(&mut moved);
+    let delta = scene.cursor_delta();
+    let keys = &scene.keys;
     let Some(mut model) = model else {
         return;
     };
     let (bounds, model) = &mut *model;
     let (navigation, view, projection, camera) = *camera;
-    if keys.just_pressed(KeyCode::Home) {
+    if (keys.just_pressed(KeyCode::Home) && !scene.widget_has_keys())
+        || pads.just_pressed(gamepad::RESET)
+    {
         **model = Transform::default();
     }
 
-    let mut turn = Vec2::ZERO;
+    let dt = time.delta_secs().min(0.05);
+    let mut turn = pads.turn_model() * Vec2::new(1.0, -1.0) * STICK_TURN_SPEED * dt;
     let mut shift_by = Vec2::ZERO;
-    let shift = shift(&keys);
-    if buttons.pressed(MouseButton::Middle) || (buttons.pressed(MouseButton::Left) && shift) {
+    let shift = shift(keys);
+    if scene.held(MouseButton::Middle) || (scene.held(MouseButton::Left) && shift) {
         if let (Projection::Perspective(perspective), Some(viewport)) =
             (projection, camera.logical_viewport_size())
         {
             let center = model.transform_point(bounds.center);
             shift_by += delta * units_per_pixel(view, center, perspective.fov, viewport.y);
         }
-    } else if buttons.pressed(MouseButton::Left) {
+    } else if scene.held(MouseButton::Left) {
         turn += delta * MODEL_SENSITIVITY;
     }
     let direction = Vec2::new(
-        axis(&keys, &[KeyCode::KeyL], &[KeyCode::KeyJ]),
-        axis(&keys, &[KeyCode::KeyK], &[KeyCode::KeyI]),
-    ) * time.delta_secs().min(0.05);
+        axis(keys, &[KeyCode::KeyL], &[KeyCode::KeyJ]),
+        axis(keys, &[KeyCode::KeyK], &[KeyCode::KeyI]),
+    ) * dt;
     if shift {
         shift_by += direction * navigation.speed() * 60.0;
     } else {

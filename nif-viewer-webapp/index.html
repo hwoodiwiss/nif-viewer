@@ -11,14 +11,14 @@
         color: #ddd;
         font-family: system-ui, sans-serif;
       }
-      #toolbar, .controls {
+      #toolbar {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         gap: 0.75rem;
         margin-bottom: 0.5rem;
       }
-      #toolbar label, .controls label {
+      #toolbar label {
         font-size: 0.85rem;
       }
       button {
@@ -117,29 +117,11 @@
       <button id="load-btn">Load</button>
       <span id="status"></span>
     </div>
-    <div class="controls">
-      <label>Speed:
-        <input type="number" id="cam-speed" min="0.001" step="0.1" value="0.2" style="width: 4.5rem" />
-      </label>
-      <label>Light: <input type="color" id="light-color" value="#ffffff" /></label>
-      <label>Azimuth:
-        <input type="range" id="light-azimuth" min="0" max="360" step="1" value="240" />
-      </label>
-      <label>Elevation:
-        <input type="range" id="light-elevation" min="-89" max="89" step="1" value="55" />
-      </label>
-      <label>Intensity:
-        <input type="range" id="light-intensity" min="0" max="20" step="0.1" value="8" />
-      </label>
-      <label>Auto-orbit:
-        <input type="checkbox" id="light-orbit" checked />
-      </label>
-    </div>
     <canvas id="nif-canvas"></canvas>
     <p id="controls-help">
       Drag: rotate model &bull; Shift+drag: move model &bull; Right drag: look
       &bull; Wheel/WASD/E/Q: move camera &bull; O: Fly/Orbit &bull; F: frame
-      &bull; Home: reset
+      &bull; Home: reset &bull; B: light box &bull; U: hide controls &bull; Controller supported
     </p>
     <div id="structure-panel"></div>
     <script src="./bootstrap.js"></script>

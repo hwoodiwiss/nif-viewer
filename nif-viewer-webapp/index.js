@@ -3,6 +3,7 @@ import * as wasm from "../nif-viewer-lib/pkg/nif_viewer_lib";
 // Expose the module for external hosts (Blazor interop, debugging, tests).
 window.nifViewer = wasm;
 
+wasm.set_controls_visible(true);
 wasm.attach("nif-canvas").catch((e) => {
   document.getElementById("status").textContent = `Viewer failed to start: ${e}`;
 });
@@ -11,40 +12,6 @@ const status = document.getElementById("status");
 const setStatus = (text) => {
   status.textContent = text;
 };
-
-// --- Camera / light controls -------------------------------------------
-
-const camSpeedInput = document.getElementById("cam-speed");
-camSpeedInput.addEventListener("change", () => {
-  const speed = parseFloat(camSpeedInput.value);
-  if (Number.isFinite(speed) && speed > 0) wasm.set_camera_speed(speed);
-});
-
-const pushLight = () => {
-  const hex = document.getElementById("light-color").value;
-  const r = parseInt(hex.slice(1, 3), 16) / 255;
-  const g = parseInt(hex.slice(3, 5), 16) / 255;
-  const b = parseInt(hex.slice(5, 7), 16) / 255;
-  const az = (parseFloat(document.getElementById("light-azimuth").value) * Math.PI) / 180;
-  const el = (parseFloat(document.getElementById("light-elevation").value) * Math.PI) / 180;
-  // Direction the light TRAVELS: elevation>0 means light shines downwards.
-  const x = Math.cos(el) * Math.cos(az);
-  const z = Math.cos(el) * Math.sin(az);
-  const y = -Math.sin(el);
-  const intensity = parseFloat(document.getElementById("light-intensity").value);
-  const orbit = document.getElementById("light-orbit").checked;
-  wasm.set_light(r, g, b, x, y, z, intensity, 0.25, orbit);
-};
-for (const id of ["light-color", "light-azimuth", "light-elevation", "light-intensity"]) {
-  document.getElementById(id).addEventListener("input", () => {
-    // User set an explicit direction/colour: turn auto-orbit off.
-    if (id === "light-azimuth" || id === "light-elevation") {
-      document.getElementById("light-orbit").checked = false;
-    }
-    pushLight();
-  });
-}
-document.getElementById("light-orbit").addEventListener("change", pushLight);
 
 // Normalize a path to lowercase forward slashes.
 const normalize = (p) => p.toLowerCase().replaceAll("\\", "/");

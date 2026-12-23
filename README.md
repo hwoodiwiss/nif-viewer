@@ -9,7 +9,7 @@ browser):
 | Crate | Owns |
 |---|---|
 | `nif-scene` | NIF/`.mesh`/`.mat` parsing (`nif`), staged dependency sessions (`load_session`), DDS decoding and ORM packing (`textures`), NIF → `NifModel` conversion (`nif_scene::nif_to_scene`: Bevy `Mesh`/`Image` assets plus `NifModel::spawn`), `BethesdaMaterial` and its shader (`materials`), and native data-folder resolution (`disk`). No window or browser code. |
-| `nif-viewer-bevy` | `ViewerPlugin`: camera, mouse and keyboard navigation, light, load status and capture, controlled through a `ViewerHandle` command/status queue. `viewer_app` builds a windowed app, `headless::HeadlessViewer` renders offscreen. |
+| `nif-viewer-bevy` | `ViewerPlugin`: camera, mouse, keyboard and controller navigation, light, light box, load status and capture, controlled through a `ViewerHandle` command/status queue. `ControlPanelPlugin` adds the on-screen controls. `viewer_app` builds a windowed app with both, `headless::HeadlessViewer` renders offscreen. |
 | `nif-viewer-lib` | Entry points only: native `run()` and the wasm-bindgen exports. Re-exports `nif` for compatibility. |
 | `nif-viewer-app` | Native executable (initialises logging, calls `nif_viewer_lib::run`). |
 
@@ -57,6 +57,7 @@ Native environment variables:
 | `NIF_PATH` | NIF file to load at startup (CLI arg takes precedence) |
 | `NIF_CAPTURE=<frame#>` | Capture that frame, or the first later one showing the model, to `screenshot_NNNN_frame_output.png` in the working directory; useful for scripted rendering checks |
 | `NIF_CAM_SPEED=<f32>` | Camera navigation speed, in units per 1/60 second; overrides the automatic scale-aware default (`bounding radius / 50`) applied when a model loads |
+| `NIF_LIGHTBOX=1` | Show the light box at startup |
 | `NIF_LIGHT_COLOR="r,g,b"` | Directional light colour as 0-1 floats (e.g. `"1,0.2,0.2"`) |
 | `NIF_LIGHT_DIR="x,y,z"` | Direction the light travels (normalized internally); setting this disables the slow auto-orbit |
 | `NIF_LIGHT_INTENSITY=<f32>` | Light intensity (default 8.0) |
@@ -81,10 +82,37 @@ These work in the native viewer and, after clicking the canvas, in the browser.
 | Switch between Fly and Orbit | | O |
 | Frame the model | | F |
 | Reset the camera and model | | Home |
+| Show / hide the light box | Control panel | B |
+| Show / hide the control panel | | U |
 | Screenshot | | Backspace |
 
 In Fly mode (the default) the camera moves freely; in Orbit mode it turns
 around the point it is looking at. Keys refer to positions on a US keyboard.
+
+**Controller**
+
+Connect a standard controller; browsers report it once a button is pressed.
+
+| Input | Action |
+|---|---|
+| Left stick | Move the camera |
+| Right stick | Look around |
+| Left / right trigger | Move down / up |
+| Hold a shoulder button + right stick | Rotate the model |
+| A (Xbox) / Cross | Frame the model |
+| B / Circle | Reset the camera and model |
+| X / Square | Show / hide the light box |
+| Y / Triangle | Switch between Fly and Orbit |
+
+The control panel needs a mouse or keyboard.
+
+Building the native app on Linux needs the `libudev` development files for this.
+
+A panel drawn with Bevy's Feathers widgets controls the speed (relative to the
+default for the model), light colour, intensity, ambient light, direction and auto-orbit, and
+the light box: a white box around the model that also softens the light. The
+panel is left out of screenshots. In the browser it is hidden until the page
+calls `set_controls_visible(true)`.
 
 ### Rendering
 
@@ -163,6 +191,8 @@ This produces `nif-viewer-lib/pkg`, an ES module exporting:
 - `run_wasm()` — legacy entry point that creates and appends its own canvas.
 - `viewer_status(): object` — `{ state, error, load: { ticket, name, state, error, diagnostics } }`. Viewer `state`: `initializing` / `ready` / `suspended` / `device-lost` / `failed` / `disposed`. Load `state`: `queued` / `uploaded` / `rendered` (first frame submitted) / `failed` / `superseded`.
 - `set_camera_speed(speed: number)` — set the navigation speed (applied on the next frame; loading a model resets it to a scale-aware default of `bounding radius / 50`).
+- `set_controls_visible(visible: boolean)`: show the control panel on the canvas (hidden by default).
+- `set_lightbox(shown: boolean)`: show a white light box around the model.
 - `set_light(r, g, b, x, y, z, intensity, ambient, autoOrbit: boolean)` — configure the directional light: colour (0-1 floats), travel direction (normalized internally), intensity, constant ambient, and whether the direction slowly auto-orbits about the Y axis.
 - `parse_nif_structure(nifBytes: Uint8Array): object` — parse the raw block structure (header, block list with per-block fields and child refs, string table) without rendering; useful for introspection UIs.
 

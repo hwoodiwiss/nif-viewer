@@ -15,11 +15,19 @@ public sealed class NifViewerInterop(IJSRuntime jsRuntime) : IAsyncDisposable
     private async ValueTask<IJSObjectReference> GetModuleAsync() =>
         _module ??= await jsRuntime.InvokeAsync<IJSObjectReference>("import", ModulePath);
 
-    /// <summary>Loads the interop module and initializes the wasm runtime. Idempotent.</summary>
-    public async Task InitializeAsync()
+    /// <summary>
+    /// Downloads and initializes the wasm module. Idempotent. Other members do this
+    /// on first use; call it earlier to download ahead of showing a viewer.
+    /// </summary>
+    public Task InitializeAsync() => InitializeAsync(null);
+
+    /// <inheritdoc cref="InitializeAsync()"/>
+    /// <param name="progress">Receives download progress, unless already downloaded.</param>
+    public async Task InitializeAsync(IProgress<NifViewerDownloadProgress>? progress)
     {
         var module = await GetModuleAsync();
-        await module.InvokeVoidAsync("init");
+        using var progressRef = progress is null ? null : DotNetObjectReference.Create(new ProgressBridge(progress));
+        await module.InvokeVoidAsync("init", progressRef);
     }
 
     /// <summary>
@@ -63,6 +71,22 @@ public sealed class NifViewerInterop(IJSRuntime jsRuntime) : IAsyncDisposable
     }
 
     /// <summary>
+    /// Shows or hides the control panel drawn on the canvas (hidden by default).
+    /// </summary>
+    public async Task SetControlsVisibleAsync(bool visible)
+    {
+        var module = await GetModuleAsync();
+        await module.InvokeVoidAsync("setControlsVisible", visible);
+    }
+
+    /// <summary>Shows or hides a white light box around the model.</summary>
+    public async Task SetLightboxAsync(bool shown)
+    {
+        var module = await GetModuleAsync();
+        await module.InvokeVoidAsync("setLightbox", shown);
+    }
+
+    /// <summary>
     /// Parses the raw block structure of a NIF (header, block list, refs,
     /// string table) without rendering it. Returned as a
     /// <see cref="System.Text.Json.JsonElement"/> so the C# surface stays
@@ -102,6 +126,13 @@ public sealed class NifViewerInterop(IJSRuntime jsRuntime) : IAsyncDisposable
     }
 
     private sealed record LoadResultDto(string[]? Missing, long Ticket);
+
+    /// <summary>Exposes an <see cref="IProgress{T}"/> to JS.</summary>
+    private sealed class ProgressBridge(IProgress<NifViewerDownloadProgress> progress)
+    {
+        [JSInvokable]
+        public void Report(long received, long? total) => progress.Report(new(received, total));
+    }
 
     /// <summary>Exposes an <see cref="INifDependencyResolver"/> to JS.</summary>
     private sealed class ResolverBridge(INifDependencyResolver resolver)

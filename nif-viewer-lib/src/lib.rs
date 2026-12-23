@@ -41,7 +41,7 @@ fn convert_and_queue(
 /// `NIF_PATH`.
 ///
 /// Debug environment: `NIF_LIGHT_{COLOR,DIR,INTENSITY,AMBIENT}`,
-/// `NIF_CAM_SPEED`, `NIF_CAPTURE=<frame>`. Backspace captures PNG screenshots.
+/// `NIF_CAM_SPEED`, `NIF_LIGHTBOX=1`, `NIF_CAPTURE=<frame>`. Backspace captures PNG screenshots.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> anyhow::Result<()> {
     use nif_viewer_bevy::bevy::prelude::{App, AppExit, Last, MessageWriter, Res, Window};
@@ -53,6 +53,7 @@ pub fn run() -> anyhow::Result<()> {
     let mut light = LightSettings::default();
     apply_light_env(&mut light);
     let handle = ViewerHandle::new();
+    handle.set_lightbox(std::env::var("NIF_LIGHTBOX").is_ok_and(|v| v == "1"));
 
     // Captures wait until the model, if any, is on screen.
     let mut drawn = true;
@@ -116,6 +117,7 @@ pub fn run() -> anyhow::Result<()> {
             exit_on_escape: true,
             ..Default::default()
         },
+        nif_viewer_bevy::ControlPanelPlugin { visible: true },
     );
     app.add_systems(Last, host_events);
     match app.run() {

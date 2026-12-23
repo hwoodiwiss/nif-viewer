@@ -59,6 +59,7 @@ impl HeadlessViewer {
                     ..default()
                 })
                 .disable::<WinitPlugin>()
+                .disable::<bevy::gilrs::GilrsPlugin>()
                 .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>(),
         );
         let mut target =

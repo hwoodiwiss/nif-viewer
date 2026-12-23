@@ -1,8 +1,9 @@
 // Portable WebGPU smoke test using a generated NIF (no game assets).
 // Serves dist/ under a nested URL, waits for viewer readiness, loads a
 // red-textured quad through load_nif, waits for the "rendered" milestone and
-// samples the presented canvas, then checks mouse and keyboard control.
-// Usage: node scripts/webgpu-smoke.mjs <browser.exe>
+// samples the presented canvas, then checks mouse, keyboard and controller
+// (simulated) input and the control panel.
+// Usage: node scripts/webgpu-smoke.mjs <browser.exe> [light box screenshot.png]
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -98,6 +99,7 @@ try {
       u32(0x1000); for (let i = 0; i < 4; i++) u32(0);
       for (let i = 0; i < 16; i++) [200, 40, 40, 255].forEach(u8);
     });
+    window.nifViewer.set_controls_visible(false);
     window.nifViewer.set_light(1, 1, 1, -0.4, -0.8, -0.45, 8, 0.25, false);
     window.nifViewer.load_nif("quad.nif", nif, { "textures/test.dds": new Uint8Array(dds) });
     return wait((s) => ["rendered", "failed"].includes(s.load.state), 10000);
@@ -201,8 +203,75 @@ try {
   await press("o");
   shot = await drag("right", 150, 0);
   check("orbit keeps the model centred", near(shot.meanX, sample.meanX, 60) && shot.covered !== sample.covered, shot);
-  console.log("PASS: WebGPU canvas shows the generated quad and responds to mouse and keyboard");
-} catch (e) {
+  await press("o");
+  await reset("orbiting");
+
+  // The viewer polls navigator.getGamepads() every frame.
+  await page.evaluate(() => {
+    const pad = {
+      id: "Simulated", index: 0, connected: true, mapping: "standard", timestamp: 0,
+      axes: [0, 0, 0, 0],
+      buttons: Array.from({ length: 17 }, () => ({ pressed: false, touched: false, value: 0 })),
+    };
+    navigator.getGamepads = () => [pad];
+    window.pad = (axes, buttons = []) => {
+      pad.axes = axes;
+      pad.buttons.forEach((b, i) => { b.pressed = buttons.includes(i); b.value = +b.pressed; });
+    };
+  });
+  await settle();
+  const pad = async (axes, buttons) => {
+    await page.evaluate((a, b) => window.pad(a, b), axes, buttons);
+    await new Promise((r) => setTimeout(r, 400));
+    await page.evaluate(() => window.pad([0, 0, 0, 0]));
+    await settle();
+    return capture();
+  };
+  const padReset = async (what) => {
+    shot = await pad([0, 0, 0, 0], [1]);
+    check(`controller reset after ${what}`, shot.covered === sample.covered, shot);
+  };
+  shot = await pad([0, -1, 0, 0]);
+  check("left stick up moves closer", shot.covered > sample.covered * 1.05, shot);
+  await padReset("moving");
+  shot = await pad([0, 0, 0.6, 0]);
+  check("right stick looks right", shot.meanX < sample.meanX - 20 || shot.covered === 0, shot);
+  await padReset("looking");
+  shot = await pad([0, 0, 1, 0], [4]);
+  check("shoulder and right stick turn the model", shot.covered < sample.covered * 0.97 && Math.abs(shot.meanX - sample.meanX) < 40, shot);
+  await padReset("turning");
+
+  // Panel positions are measured from the top right corner of the canvas.
+  const onPanel = (right, top) => [box.x + box.width - right, box.y + top];
+  await page.evaluate(() => window.nifViewer.set_controls_visible(true));
+  await settle();
+  await page.mouse.move(...onPanel(22, 108));
+  await settle();
+  await page.mouse.down();
+  await page.mouse.move(...onPanel(300, 108), { steps: 10 });
+  await settle();
+  await page.mouse.up();
+  await page.mouse.wheel({ deltaY: 0 });
+  await settle();
+  shot = await capture();
+  check("the red slider removes red light", shot.centre[0] < 60, shot);
+  await page.evaluate(() => {
+    window.nifViewer.set_light(1, 1, 1, -0.4, -0.8, -0.45, 8, 0.25, false);
+    window.nifViewer.set_controls_visible(false);
+  });
+  await settle();
+  shot = await capture();
+  check("using the panel leaves the view alone", shot.covered === sample.covered, shot);
+  await page.evaluate(() => window.nifViewer.set_controls_visible(true));
+  await settle();
+  await page.mouse.click(...onPanel(243, 299), { delay: 100 });
+  await new Promise((r) => setTimeout(r, 1000));
+  shot = await capture();
+  check("the checkbox shows the light box", shot.corner[0] > 100, shot);
+  if (process.argv[3]) await canvas.screenshot({ path: process.argv[3] });
+  shot = await press("b");
+  check("B hides the light box", shot.corner[0] < 10, shot);
+  console.log("PASS: WebGPU canvas shows the generated quad and responds to mouse, keyboard, controller and panel");} catch (e) {
   failed = true;
   console.error(`FAIL: ${e.message}`);
 } finally {

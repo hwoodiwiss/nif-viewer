@@ -2,6 +2,8 @@
 
 use bevy::prelude::*;
 
+use crate::lightbox::{Lightbox, REFLECTED_LIGHT};
+
 /// Directional and ambient light, optionally animated.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct LightSettings {
@@ -37,6 +39,7 @@ impl LightSettings {
 
 pub(crate) fn update_light(
     mut settings: ResMut<LightSettings>,
+    lightbox: Res<Lightbox>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut light: Single<(&mut DirectionalLight, &mut Transform)>,
 ) {
@@ -50,7 +53,7 @@ pub(crate) fn update_light(
     light.illuminance = settings.intensity;
     **transform = Transform::default().looking_to(settings.normalized_direction(), Vec3::Y);
     ambient.color = colour;
-    ambient.brightness = settings.ambient;
+    ambient.brightness = settings.ambient + if lightbox.0 { REFLECTED_LIGHT } else { 0.0 };
 }
 
 #[cfg(test)]

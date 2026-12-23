@@ -10,8 +10,8 @@ changing the library, its tests, or the Blazor package.
 - `nif-scene`: NIF parsing, dependency sessions, NIF → Bevy mesh/image/material conversion,
   `BethesdaMaterial` and its embedded WESL shader, native data-folder resolution. See its
   scoped `AGENTS.md` and `tests/AGENTS.md`.
-- `nif-viewer-bevy`: Bevy plugin with camera navigation, light, load status, capture,
-  `ViewerHandle` commands/status, and a headless viewer for tests.
+- `nif-viewer-bevy`: Bevy plugin with camera navigation, light, light box, control panel, load
+  status, capture, `ViewerHandle` commands/status, and a headless viewer for tests.
 - `nif-viewer-lib`: entry points only (native `run`, WASM exports) orchestrating the crates above.
 - `nif-viewer-app`: native application host.
 - `nif-viewer-webapp`: JavaScript/web bundler host.

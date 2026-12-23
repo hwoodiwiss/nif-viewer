@@ -80,6 +80,8 @@ pub(crate) struct Commands {
     pub scene: Option<PendingScene>,
     pub camera_speed: Option<f32>,
     pub light: Option<LightSettings>,
+    pub lightbox: Option<bool>,
+    pub panel_visible: Option<bool>,
 }
 
 struct Shared {
@@ -152,6 +154,16 @@ impl ViewerHandle {
 
     pub fn set_light(&self, light: LightSettings) {
         self.lock().commands.light = Some(light);
+    }
+
+    /// Show the model in a white box with softer light.
+    pub fn set_lightbox(&self, shown: bool) {
+        self.lock().commands.lightbox = Some(shown);
+    }
+
+    /// Show the control panel, if the app has one.
+    pub fn set_panel_visible(&self, visible: bool) {
+        self.lock().commands.panel_visible = Some(visible);
     }
 
     /// Take queued events (oldest first). At most 256 are retained.
