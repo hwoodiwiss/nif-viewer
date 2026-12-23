@@ -97,7 +97,8 @@ The control panel needs a mouse or keyboard.
 ## On-screen controls
 
 The viewer can draw its own control panel on the canvas, for speed, light and
-the light box. It is hidden by default:
+the light box. Leave "Single render pass" on, except to test for a rendering
+fault that some GPUs have without it. The panel is hidden by default:
 
 ```csharp
 await _viewer.SetControlsVisibleAsync(true);

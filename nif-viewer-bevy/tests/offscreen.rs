@@ -229,6 +229,8 @@ fn materials_blend_with_what_is_behind() {
         red.clone(),
     ];
     assert_near(layers(v, &sorted), [0, 188, 188, 255]);
+    v.handle().set_single_pass(false);
+    assert_near(layers(v, &sorted), [0, 188, 188, 255]);
 }
 
 #[test]

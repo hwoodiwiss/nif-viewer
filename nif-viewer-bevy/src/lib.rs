@@ -12,6 +12,7 @@ mod handle;
 pub mod headless;
 mod light;
 mod lightbox;
+mod main_pass;
 mod navigation;
 mod panel;
 
@@ -34,11 +35,13 @@ pub use bevy;
 pub use handle::{LoadTicket, ViewerEvent, ViewerHandle, ViewerState};
 pub use light::LightSettings;
 pub use lightbox::Lightbox;
+pub use main_pass::SinglePass;
 pub use navigation::{NavigationCamera, NavigationMode};
 pub use panel::{ControlPanelPlugin, PanelVisible};
 
 use first_frame::{AwaitedModel, FirstFramePlugin};
 use handle::PendingScene;
+use main_pass::SinglePassPlugin;
 use navigation::ModelBounds;
 
 /// Save the next frame as `screenshot_NNNN_frame_output.png`: to the working
@@ -47,6 +50,8 @@ use navigation::ModelBounds;
 pub struct SaveScreenshot;
 
 /// Displays the models queued on `handle` with its own camera and light.
+///
+/// Changes how the whole app is drawn; see [`SinglePass`].
 #[derive(Default)]
 pub struct ViewerPlugin {
     pub handle: ViewerHandle,
@@ -69,7 +74,7 @@ impl Plugin for ViewerPlugin {
             .insert_resource(ClearColor(Color::BLACK))
             .insert_resource(RenderErrorHandler(stop_on_render_error))
             .add_message::<SaveScreenshot>()
-            .add_plugins((BethesdaMaterialPlugin, FirstFramePlugin))
+            .add_plugins((BethesdaMaterialPlugin, FirstFramePlugin, SinglePassPlugin))
             .add_systems(Startup, (setup, lightbox::setup_lightbox))
             .add_systems(
                 Update,
@@ -206,7 +211,7 @@ fn apply_commands(
     handle: Res<ViewerHandle>,
     mut displayed: DisplayedModel,
     mut light: ResMut<LightSettings>,
-    mut lightbox: ResMut<Lightbox>,
+    (mut lightbox, mut single_pass): (ResMut<Lightbox>, ResMut<SinglePass>),
     panel: Option<ResMut<PanelVisible>>,
     mut camera: Single<(&mut NavigationCamera, &mut Transform)>,
 ) {
@@ -254,6 +259,9 @@ fn apply_commands(
     }
     if let Some(shown) = queued.lightbox {
         lightbox.0 = shown;
+    }
+    if let Some(enabled) = queued.single_pass {
+        single_pass.0 = enabled;
     }
     if let (Some(visible), Some(mut panel)) = (queued.panel_visible, panel) {
         panel.0 = visible;

@@ -1,4 +1,4 @@
-//! On-screen panel for the light, camera speed and light box.
+//! On-screen panel for the light, camera speed, light box and render pass.
 
 use bevy::feathers::containers::{pane, pane_body, pane_header};
 use bevy::feathers::controls::{
@@ -18,6 +18,7 @@ use bevy::window::PrimaryWindow;
 
 use crate::light::LightSettings;
 use crate::lightbox::Lightbox;
+use crate::main_pass::SinglePass;
 use crate::navigation::NavigationCamera;
 use crate::{save_screenshot, SaveScreenshot};
 
@@ -66,6 +67,7 @@ enum Setting {
     Elevation,
     AutoOrbit,
     Lightbox,
+    SinglePass,
 }
 
 fn panel() -> impl Scene {
@@ -119,6 +121,8 @@ fn panel() -> impl Scene {
                 @checkbox("Auto-orbit light", Setting::AutoOrbit)
                 --
                 @checkbox("Light box (B)", Setting::Lightbox)
+                --
+                @checkbox("Single render pass", Setting::SinglePass)
             ]
         ]
     }
@@ -197,7 +201,7 @@ fn slider_changed(
             light.direction = direction(angles(light.direction).0, value);
             light.auto_orbit = false;
         }
-        Setting::AutoOrbit | Setting::Lightbox => {}
+        Setting::AutoOrbit | Setting::Lightbox | Setting::SinglePass => {}
     }
 }
 
@@ -206,10 +210,12 @@ fn checkbox_changed(
     settings: Query<&Setting>,
     mut light: ResMut<LightSettings>,
     mut lightbox: ResMut<Lightbox>,
+    mut single_pass: ResMut<SinglePass>,
 ) {
     match settings.get(change.source) {
         Ok(Setting::AutoOrbit) => light.auto_orbit = change.value,
         Ok(Setting::Lightbox) => lightbox.0 = change.value,
+        Ok(Setting::SinglePass) => single_pass.0 = change.value,
         _ => {}
     }
 }
@@ -218,7 +224,7 @@ fn checkbox_changed(
 fn show_settings(
     mut commands: Commands,
     light: Res<LightSettings>,
-    lightbox: Res<Lightbox>,
+    (lightbox, single_pass): (Res<Lightbox>, Res<SinglePass>),
     camera: Single<&NavigationCamera>,
     widgets: Query<(Entity, &Setting, Option<&SliderValue>, Has<Checked>)>,
     mut colour_sliders: Query<&mut SliderBaseColor>,
@@ -237,10 +243,11 @@ fn show_settings(
             Setting::Ambient => (light.ambient * 100.0).round() / 100.0,
             Setting::Azimuth => azimuth.round(),
             Setting::Elevation => elevation.round(),
-            Setting::AutoOrbit | Setting::Lightbox => {
+            Setting::AutoOrbit | Setting::Lightbox | Setting::SinglePass => {
                 let on = match setting {
                     Setting::AutoOrbit => light.auto_orbit,
-                    _ => lightbox.0,
+                    Setting::Lightbox => lightbox.0,
+                    _ => single_pass.0,
                 };
                 if on && !checked {
                     commands.entity(entity).insert(Checked);

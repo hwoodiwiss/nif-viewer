@@ -110,7 +110,9 @@ Building the native app on Linux needs the `libudev` development files for this.
 
 A panel drawn with Bevy's Feathers widgets controls the speed (relative to the
 default for the model), light colour, intensity, ambient light, direction and auto-orbit, and
-the light box: a white box around the model that also softens the light. The
+the light box: a white box around the model that also softens the light. "Single
+render pass" is for testing: turn it off to draw transparent meshes in a second
+pass, which some GPUs get wrong in the browser. The
 panel is left out of screenshots. In the browser it is hidden until the page
 calls `set_controls_visible(true)`.
 

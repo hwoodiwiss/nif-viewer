@@ -3,7 +3,7 @@
 // red-textured quad through load_nif, waits for the "rendered" milestone and
 // samples the presented canvas, then checks mouse, keyboard and controller
 // (simulated) input and the control panel.
-// Usage: node scripts/webgpu-smoke.mjs <browser.exe> [light box screenshot.png]
+// Usage: node scripts/webgpu-smoke.mjs <browser.exe> [light box screenshot.png] [blended screenshot.png]
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,7 +11,21 @@ import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer-core";
 
 const [browserExe] = process.argv.slice(2);
-const dist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "dist");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const dist = path.join(root, "nif-viewer-webapp", "dist");
+
+// dist/ bundles nif-viewer-lib/pkg, which is easy to forget to rebuild.
+const newest = (dir, pattern) =>
+  Math.max(0, ...fs.readdirSync(dir, { recursive: true })
+    .filter((file) => pattern.test(file))
+    .map((file) => fs.statSync(path.join(dir, file)).mtimeMs));
+const built = newest(path.join(root, "nif-viewer-lib", "pkg"), /\.wasm$/);
+const sources = ["nif-scene", "nif-viewer-bevy", "nif-viewer-lib"]
+  .map((crate) => newest(path.join(root, crate, "src"), /\.(rs|wesl)$/));
+if (built < Math.max(...sources) || newest(dist, /\.wasm$/) < built) {
+  console.error("FAIL: dist/ is older than the Rust sources. Run `wasm-pack build --release` in nif-viewer-lib, then `npm run build`.");
+  process.exit(1);
+}
 const prefix = "/nested/app/";
 
 const mime = (p) =>
@@ -60,7 +74,9 @@ try {
     const ready = await wait((s) => s.state !== "initializing", 20000);
     if (ready?.state !== "ready") return ready;
 
-    // Generated FO3/NV NiTriStrips quad (mirrors nif-viewer-lib/tests/regression.rs).
+    // Generated FO3/NV NiTriStrips quad (mirrors nif-viewer-lib/tests/regression.rs),
+    // optionally with a NiAlphaProperty that blends by source alpha.
+    const makeNif = (blended) => {
     const out = [];
     const u8 = (v) => out.push(v & 255);
     const u16 = (v) => { u8(v); u8(v >> 8); };
@@ -71,7 +87,8 @@ try {
     const shape = block(() => {
       u32(0); u32(0); u32(0xffffffff); u32(14);
       [10, 20, 30].forEach(f32); [1, 0, 0, 0, 1, 0, 0, 0, 1].forEach(f32); f32(2);
-      u32(1); u32(2); u32(0xffffffff); u32(1); u32(0xffffffff); u32(0); u32(0xffffffff); u8(0);
+      if (blended) { u32(2); u32(2); u32(4); } else { u32(1); u32(2); }
+      u32(0xffffffff); u32(1); u32(0xffffffff); u32(0); u32(0xffffffff); u8(0);
     });
     const data = block(() => {
       u32(0); u16(4); u8(0); u8(0); u8(1);
@@ -83,26 +100,35 @@ try {
     });
     const shader = block(() => { u32(0xffffffff); u32(0); u32(0xffffffff); for (let i = 0; i < 22; i++) u8(0); u32(3); });
     const textures = block(() => { u32(2); str("textures\\test.dds"); str("textures\\test_n.dds"); });
-    const blocks = [shape, data, shader, textures];
+    const alpha = block(() => { u32(0xffffffff); u32(0); u32(0xffffffff); u16(0x10ed); u8(0); });
+    const blocks = [shape, data, shader, textures, ...(blended ? [alpha] : [])];
+    const names = ["NiTriStrips", "NiTriStripsData", "BSShaderPPLightingProperty", "BSShaderTextureSet", "NiAlphaProperty"].slice(0, blocks.length);
     for (const c of "Gamebryo File Format, Version 20.2.0.7\n") u8(c.charCodeAt(0));
-    u32(0x14020007); u8(1); u32(11); u32(4); u32(34); [1, 0, 1, 0, 1, 0].forEach(u8);
-    u16(4); ["NiTriStrips", "NiTriStripsData", "BSShaderPPLightingProperty", "BSShaderTextureSet"].forEach(str);
-    [0, 1, 2, 3].forEach(u16); blocks.forEach((b) => u32(b.length));
+    u32(0x14020007); u8(1); u32(11); u32(blocks.length); u32(34); [1, 0, 1, 0, 1, 0].forEach(u8);
+    u16(names.length); names.forEach(str);
+    names.forEach((_, i) => u16(i)); blocks.forEach((b) => u32(b.length));
     u32(1); u32(4); str("quad"); u32(0); blocks.forEach((b) => out.push(...b)); u32(1); u32(0);
-    const nif = new Uint8Array(out);
+    return new Uint8Array(out);
+    };
 
-    const dds = block(() => {
+    const dds = [];
+    {
+      const u8 = (v) => dds.push(v & 255);
+      const u32 = (v) => { for (let i = 0; i < 4; i++) u8(v >>> (i * 8)); };
       "DDS ".split("").forEach((c) => u8(c.charCodeAt(0)));
       u32(124); u32(0x100f); u32(4); u32(4); u32(16); u32(0); u32(1);
       for (let i = 0; i < 11; i++) u32(0);
       u32(32); u32(0x41); u32(0); u32(32); [0xff, 0xff00, 0xff0000, 0xff000000].forEach(u32);
       u32(0x1000); for (let i = 0; i < 4; i++) u32(0);
       for (let i = 0; i < 16; i++) [200, 40, 40, 255].forEach(u8);
-    });
+    }
     window.nifViewer.set_controls_visible(false);
     window.nifViewer.set_light(1, 1, 1, -0.4, -0.8, -0.45, 8, 0.25, false);
-    window.nifViewer.load_nif("quad.nif", nif, { "textures/test.dds": new Uint8Array(dds) });
-    return wait((s) => ["rendered", "failed"].includes(s.load.state), 10000);
+    window.loadQuad = (name, blended) => {
+      window.nifViewer.load_nif(name, makeNif(blended), { "textures/test.dds": new Uint8Array(dds) });
+      return wait((s) => s.load.name === name && ["rendered", "failed"].includes(s.load.state), 10000);
+    };
+    return window.loadQuad("quad.nif", false);
   });
   console.log("status:", JSON.stringify(status));
   if (status?.load?.state !== "rendered") throw new Error("model did not reach the rendered milestone");
@@ -271,7 +297,29 @@ try {
   if (process.argv[3]) await canvas.screenshot({ path: process.argv[3] });
   shot = await press("b");
   check("B hides the light box", shot.corner[0] < 10, shot);
-  console.log("PASS: WebGPU canvas shows the generated quad and responds to mouse, keyboard, controller and panel");} catch (e) {
+  // Blended meshes must draw on a large canvas. This quad is too simple to
+  // trigger the repeated blocks described in nif-viewer-bevy/src/main_pass.rs;
+  // check that with a complex model and the "Single render pass" checkbox.
+  await page.evaluate(() => {
+    window.nifViewer.set_controls_visible(false);
+    const canvas = document.getElementById("nif-canvas");
+    canvas.style.cssText = "position:fixed;inset:0;width:100vw;height:100vh;z-index:1";
+  });
+  await page.setViewport({ width: 1976, height: 1112 });
+  await settle();
+  const large = [];
+  for (const blended of [false, true]) {
+    const name = `large-${blended}.nif`;
+    const loaded = await page.evaluate((...args) => window.loadQuad(...args), name, blended);
+    if (loaded?.load?.state !== "rendered") throw new Error(`${name} did not render`);
+    await new Promise((r) => setTimeout(r, 1000));
+    large.push(await capture());
+    if (process.argv[4]) await canvas.screenshot({ path: process.argv[4] });
+  }
+  const [solid, blended] = large;
+  check("a blended quad covers the same area as a solid one", solid.size[0] > 1900 && solid.covered > 0 && near(blended.covered, solid.covered, solid.covered / 100) && near(blended.meanX, solid.meanX, 5), { solid, blended });
+  console.log("PASS: WebGPU canvas shows generated quads and responds to mouse, keyboard, controller and panel");
+} catch (e) {
   failed = true;
   console.error(`FAIL: ${e.message}`);
 } finally {

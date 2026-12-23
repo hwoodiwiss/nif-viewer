@@ -1,5 +1,14 @@
 # NifViewer.Blazor changelog
 
+## 0.1.0-preview.15
+
+No API changes.
+
+- Fixed models with transparent parts filling the canvas with repeated blocks on some GPUs,
+  seen in Edge on a Qualcomm Adreno X1-85. Solid and transparent meshes are now drawn in
+  one render pass.
+- The control panel has a "Single render pass" checkbox to turn this fix off for testing.
+
 ## 0.1.0-preview.14
 
 No C#, JavaScript or WASM API changes. Mostly for Fallout 3 and New Vegas files:

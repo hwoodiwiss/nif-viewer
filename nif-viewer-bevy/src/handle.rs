@@ -81,6 +81,7 @@ pub(crate) struct Commands {
     pub camera_speed: Option<f32>,
     pub light: Option<LightSettings>,
     pub lightbox: Option<bool>,
+    pub single_pass: Option<bool>,
     pub panel_visible: Option<bool>,
 }
 
@@ -159,6 +160,11 @@ impl ViewerHandle {
     /// Show the model in a white box with softer light.
     pub fn set_lightbox(&self, shown: bool) {
         self.lock().commands.lightbox = Some(shown);
+    }
+
+    /// See [`crate::SinglePass`].
+    pub fn set_single_pass(&self, enabled: bool) {
+        self.lock().commands.single_pass = Some(enabled);
     }
 
     /// Show the control panel, if the app has one.
