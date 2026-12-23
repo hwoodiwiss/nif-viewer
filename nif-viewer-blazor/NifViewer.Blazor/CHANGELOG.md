@@ -1,5 +1,21 @@
 # NifViewer.Blazor changelog
 
+## Unreleased
+
+No C#, JavaScript or WASM API changes. Mostly for Fallout 3 and New Vegas files:
+
+- `NiTriShape` and `BSSegmentedTriShape` meshes are drawn, as are meshes below
+  `NiBillboardNode`, `BSValueNode`, `BSMasterParticleSystem` and destructible-object
+  nodes. Billboards do not turn towards the camera.
+- **Behaviour:** meshes marked as hidden, such as later damage stages, are no longer
+  drawn unless the file has nothing else to show.
+- Meshes without a texture set, such as glows and beams, use the texture of their
+  `NiTexturingProperty`. They are still drawn opaque.
+- The structure view decodes material, texturing, source texture, visibility, alpha and
+  texture transform controller, bool and float interpolator and key, rigid body and
+  convex collision blocks, and shows them below the block that uses them.
+- Material colours, animation and collision shapes are not drawn yet.
+
 ## 0.1.0-preview.13
 
 - **Breaking:** removed the `NifViewerControls` component. Use the control panel

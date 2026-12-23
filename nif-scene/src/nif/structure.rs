@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 use super::blocks::{InterpolatorValue, KeyGroup, RigidBody, TextureMap, TEXTURE_SLOTS};
-use super::parser::{parse_blocks, AvObject, Block, GeoSource, ObjectNet};
+use super::parser::{parse_blocks, AvFlags, AvObject, Block, GeoSource, ObjectNet, TriIndices};
 use super::reader::NifError;
 
 /// Parse a NIF and return a JSON description of its raw block structure.
@@ -92,6 +92,7 @@ fn av_fields(av: &AvObject) -> Value {
     json!({
         "name": av.net.name,
         "flags": av.flags.bits(),
+        "hidden": av.flags.contains(AvFlags::HIDDEN),
         "translation": av.translation,
         "rotation": av.rotation,
         "scale": av.scale,
@@ -264,47 +265,60 @@ fn block_details(block: &Block) -> (Option<&str>, Value, Vec<i32>) {
                 refs,
             )
         }
-        Block::TriStrips {
+        Block::TriGeometry {
             av,
             data,
             skin,
             shader,
             alpha,
+            segments,
         } => {
             let mut refs = av_children(av);
             push_refs(&mut refs, &[*data, *skin, *shader, *alpha]);
-            (
-                Some(av.name()),
-                merge(
-                    av_fields(av),
+            let mut fields = merge(
+                av_fields(av),
+                json!({
+                    "dataRef": data,
+                    "skinRef": skin,
+                    "shaderRef": shader,
+                    "alphaRef": alpha,
+                }),
+            );
+            if !segments.is_empty() {
+                let segments = segments.iter().map(|s| {
                     json!({
-                        "dataRef": data,
-                        "skinRef": skin,
-                        "shaderRef": shader,
-                        "alphaRef": alpha,
-                    }),
-                ),
-                refs,
-            )
+                        "flags": s.flags,
+                        "startIndex": s.start_index,
+                        "numTriangles": s.num_triangles,
+                    })
+                });
+                fields["segments"] = segments.collect();
+            }
+            (Some(av.name()), fields, refs)
         }
-        Block::TriStripsData {
+        Block::TriGeometryData {
             keep_flags,
             compress_flags,
             vertices,
             normals,
             vertex_colors,
             uv_sets,
-            strips,
+            indices,
         } => {
-            let fields = json!({
+            let mut fields = json!({
                 "keepFlags": keep_flags.bits(),
                 "compressFlags": compress_flags,
                 "numVertices": vertices.len(),
                 "numNormals": normals.len(),
                 "numVertexColors": vertex_colors.len(),
                 "numUvSets": uv_sets.len(),
-                "numStrips": strips.len(),
             });
+            match indices {
+                TriIndices::Strips(strips) => fields["numStrips"] = json!(strips.len()),
+                TriIndices::Triangles(triangles) => {
+                    fields["numTriangles"] = json!(triangles.len());
+                }
+            }
             (None, fields, Vec::new())
         }
         Block::Geometry {

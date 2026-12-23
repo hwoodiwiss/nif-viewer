@@ -1,6 +1,6 @@
-//! Generated Fallout 3-style NIF with material, texturing, animation and
+//! Generated Fallout 3-style NIFs with geometry, node, material, texturing, animation and
 //! collision blocks; no proprietary fixture is needed.
-use nif_scene::nif::{nif_structure, parse_nif};
+use nif_scene::nif::{nif_structure, parse_nif, Geometry, NifScene};
 use serde_json::{json, Value};
 
 const NONE: i32 = -1;
@@ -180,12 +180,16 @@ fn blocks() -> Vec<(&'static str, Out)> {
 }
 
 fn nif(blocks: &[(&str, Out)]) -> Vec<u8> {
+    nif_version(blocks, 34)
+}
+
+fn nif_version(blocks: &[(&str, Out)], bs_version: i32) -> Vec<u8> {
     let strings = ["mesh", "metal", "Textures\\Effects\\Glow.dds"];
     let mut file = out()
         .u8(b"Gamebryo File Format, Version 20.2.0.7\n")
         .i32(&[0x14020007])
         .u8(&[1])
-        .i32(&[11, blocks.len() as i32, 34])
+        .i32(&[11, blocks.len() as i32, bs_version])
         .u8(&[1, 0, 1, 0, 1, 0])
         .u16(blocks.len() as u16);
     for (name, _) in blocks {
@@ -315,4 +319,139 @@ fn bad_counts_and_refs_do_not_panic() {
         let scene = parse_nif(&nif(&wrong)).unwrap();
         assert_eq!(scene.meshes[0].material.diffuse, None);
     }
+}
+
+const SHOWN: i32 = 14;
+const HIDDEN: i32 = 15;
+
+/// NiAVObject at height `z`.
+fn av(flags: i32, z: f32) -> Out {
+    out()
+        .net(0, NONE)
+        .i32(&[flags])
+        .f32(&[0.0, 0.0, z])
+        .f32(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        .f32(&[1.0])
+        .i32(&[0, NONE]) // properties, collision
+}
+
+fn node(flags: i32, z: f32, children: &[i32]) -> Out {
+    av(flags, z)
+        .i32(&[children.len() as i32])
+        .i32(children)
+        .i32(&[0]) // effects
+}
+
+fn shape(flags: i32, z: f32, data: i32) -> Out {
+    av(flags, z)
+        .i32(&[data, NONE])
+        .i32(&[0, NONE]) // materials
+        .u8(&[0])
+}
+
+fn shape_data(triangles: &[u16]) -> Out {
+    let mut data = out()
+        .i32(&[0])
+        .u16(4)
+        .u8(&[0, 0, 1])
+        .f32(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+        .u16(1) // one UV set
+        .u8(&[0])
+        .u8(&[0; 16])
+        .u8(&[0])
+        .f32(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        .u16(0)
+        .i32(&[NONE])
+        .u16(triangles.len() as u16 / 3)
+        .i32(&[triangles.len() as i32])
+        .u8(&[1]);
+    for &index in triangles {
+        data = data.u16(index);
+    }
+    data.u16(1).u16(2).u16(0).u16(1) // a match group of two vertices
+}
+
+fn heights(scene: &NifScene) -> Vec<f32> {
+    scene
+        .meshes
+        .iter()
+        .map(|mesh| mesh.transform[3][2])
+        .collect()
+}
+
+#[test]
+fn a_triangle_list_keeps_its_order_and_attributes() {
+    let scene = parse_nif(&nif(&[
+        ("NiNode", node(SHOWN, 1.0, &[1])),
+        ("NiTriShape", shape(SHOWN, 2.0, 2)),
+        ("NiTriShapeData", shape_data(&[0, 1, 2, 2, 1, 3])),
+    ]))
+    .unwrap();
+    assert_eq!(heights(&scene), [3.0]);
+    let Geometry::Embedded(mesh) = &scene.meshes[0].geometry else {
+        panic!("not embedded")
+    };
+    assert_eq!(mesh.indices, [0, 1, 2, 2, 1, 3]);
+    assert_eq!(mesh.positions[3], [1.0, 1.0, 0.0]);
+    assert_eq!(mesh.uvs[2], [0.0, 1.0]);
+}
+
+#[test]
+fn a_triangle_list_with_a_bad_index_is_not_drawn() {
+    let scene = parse_nif(&nif(&[
+        ("NiTriShape", shape(SHOWN, 0.0, 1)),
+        ("NiTriShapeData", shape_data(&[0, 1, 4])),
+    ]))
+    .unwrap();
+    assert!(scene.meshes.is_empty());
+}
+
+#[test]
+fn segments_are_listed_and_the_whole_shape_is_drawn() {
+    let segments = |shape: Out| shape.i32(&[1]).u8(&[2]).i32(&[3, 1]);
+    let file = nif(&[
+        ("BSSegmentedTriShape", segments(shape(SHOWN, 0.0, 1))),
+        ("NiTriShapeData", shape_data(&[0, 1, 2, 2, 1, 3])),
+    ]);
+    assert_eq!(parse_nif(&file).unwrap().meshes.len(), 1);
+    let s = nif_structure(&file).unwrap();
+    assert_eq!(
+        fields(&s, 0)["segments"],
+        json!([{ "flags": 2, "startIndex": 3, "numTriangles": 1 }])
+    );
+    assert_eq!(fields(&s, 1)["numTriangles"], 2);
+}
+
+#[test]
+fn hidden_meshes_and_damage_stages_are_not_drawn() {
+    let files = |shown: i32| {
+        nif(&[
+            ("NiNode", node(SHOWN, 0.0, &[1, 2, 3, 5])),
+            ("NiTriShape", shape(shown, 1.0, 4)),
+            ("NiTriShape", shape(HIDDEN, 2.0, 4)),
+            // Billboard mode after the node fields.
+            ("NiBillboardNode", node(shown, 0.0, &[6]).u16(0)),
+            ("NiTriShapeData", shape_data(&[0, 1, 2])),
+            // Damage stages 1 to 3, now 0.
+            ("BSDamageStage", node(HIDDEN, 0.0, &[7]).u8(&[1, 3, 0])),
+            ("NiTriShape", shape(SHOWN, 3.0, 4)),
+            ("NiTriShape", shape(SHOWN, 4.0, 4)),
+        ])
+    };
+    assert_eq!(heights(&parse_nif(&files(SHOWN)).unwrap()), [1.0, 3.0]);
+    // Nothing would be left, so draw the hidden ones.
+    let all = parse_nif(&files(HIDDEN)).unwrap();
+    assert_eq!(heights(&all), [1.0, 2.0, 3.0, 4.0]);
+}
+
+#[test]
+fn early_streams_have_16_bit_object_flags() {
+    let mut block = shape(SHOWN, 5.0, 1);
+    block.0.drain(14..16);
+    let file = [
+        ("NiTriShape", block),
+        ("NiTriShapeData", shape_data(&[0, 1, 2])),
+    ];
+    let scene = parse_nif(&nif_version(&file, 21)).unwrap();
+    assert_eq!(heights(&scene), [5.0]);
 }

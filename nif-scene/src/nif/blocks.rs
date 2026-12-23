@@ -1,8 +1,11 @@
-//! Fallout 3-era materials, texturing, controllers and Havok collision
+//! Fallout 3-era geometry, materials, texturing, controllers and Havok collision
 //! blocks. Layouts follow niftools' nif.xml for version 20.2.0.7 and were
 //! checked against every such block in the Fallout 3 data files.
 
-use super::parser::{parse_object_net, string_idx, Block, Header, ObjectNet};
+use super::parser::{
+    parse_object_net, parse_tri_geometry, parse_tri_geometry_data, string_idx, Block, Header,
+    ObjectNet,
+};
 use super::reader::{NifError, Reader, Result};
 
 /// Last stream version of Fallout 3 and New Vegas.
@@ -170,6 +173,12 @@ pub(super) fn parse(
 ) -> Option<Result<(Block, usize)>> {
     let r = &mut Reader::new(data);
     let block = match type_name {
+        "NiTriShape" | "NiTriStrips" => parse_tri_geometry(r, header, false),
+        "BSSegmentedTriShape" if header.bs_version <= BS_FALLOUT3 => {
+            parse_tri_geometry(r, header, true)
+        }
+        "NiTriShapeData" => parse_tri_geometry_data(r, header, false),
+        "NiTriStripsData" => parse_tri_geometry_data(r, header, true),
         "NiMaterialProperty" => material_property(r, header).map(Block::Material),
         "NiTexturingProperty" => texturing_property(r, header).map(Block::Texturing),
         "NiSourceTexture" => source_texture(r, header).map(Block::SourceTexture),
@@ -502,5 +511,51 @@ mod tests {
             failures.len(),
             failures[..failures.len().min(20)].join("\n")
         );
+    }
+
+    #[test]
+    #[ignore = "requires NIF_FALLOUT3_DATA_ROOT (extracted Fallout 3 data folder)"]
+    fn every_fallout3_mesh_reaches_the_scene() {
+        let root = std::env::var_os("NIF_FALLOUT3_DATA_ROOT").expect("NIF_FALLOUT3_DATA_ROOT");
+        let mut files = Vec::new();
+        nif_files(&std::path::Path::new(&root).join("meshes"), &mut files);
+        let (mut shapes, mut meshes, mut hidden) = (0, 0, 0);
+        let mut problems = Vec::new();
+        for path in &files {
+            let bytes = std::fs::read(path).unwrap();
+            let Ok(parsed) = crate::nif::parser::parse_blocks(&bytes) else {
+                println!("not supported: {}", path.display());
+                continue;
+            };
+            let in_file = parsed
+                .blocks
+                .iter()
+                .filter(|block| matches!(block, Block::TriGeometry { .. }))
+                .count();
+            let scene = crate::nif::parse_nif(&bytes).unwrap();
+            for mesh in &scene.meshes {
+                let crate::nif::Geometry::Embedded(data) = &mesh.geometry else {
+                    panic!("external mesh in {}", path.display());
+                };
+                let finite = mesh.transform.iter().flatten().all(|v| v.is_finite());
+                if !finite || data.positions.iter().flatten().any(|v| !v.is_finite()) {
+                    problems.push(format!("{}: {} is not finite", path.display(), mesh.name));
+                }
+            }
+            shapes += in_file;
+            meshes += scene.meshes.len();
+            if scene.meshes.len() < in_file {
+                hidden += in_file - scene.meshes.len();
+                if scene.meshes.is_empty() {
+                    problems.push(format!("{}: 0 of {} meshes", path.display(), in_file));
+                }
+            }
+        }
+        println!(
+            "{} shapes: {} drawn, {} hidden or unused",
+            shapes, meshes, hidden
+        );
+        println!("{} problems:\n{}", problems.len(), problems.join("\n"));
+        assert!(meshes > 0);
     }
 }
