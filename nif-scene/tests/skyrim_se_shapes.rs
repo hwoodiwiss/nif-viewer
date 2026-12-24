@@ -195,6 +195,41 @@ fn a_lod_shape_is_read_like_any_other() {
 }
 
 #[test]
+fn a_switch_shows_one_child() {
+    let shape = |x: f32| {
+        let mut shape = vertices(shape(NONE, VERTEX_DESC, 1, 3).i32(&[3 * 28 + 6]), 3, true)
+            .u16(&[0, 1, 2])
+            .i32(&[0]);
+        shape.0[16..20].copy_from_slice(&x.to_le_bytes());
+        shape
+    };
+    let switch = |node_type, index| {
+        let node = out()
+            .i32(&[NONE, 0, NONE, 14])
+            .f32(&[0.0; 3])
+            .f32(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0])
+            .i32(&[NONE])
+            .i32(&[2, 1, 2]) // children
+            .i32(&[0]) // effects
+            .u16(&[3])
+            .i32(&[index]);
+        let blocks = [
+            (node_type, node),
+            ("BSTriShape", shape(1.0)),
+            ("BSTriShape", shape(2.0)),
+        ];
+        let scene = parse_nif(&nif(&blocks, 100)).unwrap();
+        let shown = scene.meshes.iter().map(|m| m.transform[3][0]);
+        shown.collect::<Vec<_>>()
+    };
+    assert_eq!(switch("NiSwitchNode", 0), [1.0]);
+    assert_eq!(switch("NiSwitchNode", 1), [2.0]);
+    // Rather show everything than nothing.
+    assert_eq!(switch("NiSwitchNode", NONE), [1.0, 2.0]);
+    assert_eq!(switch("NiLODNode", 1), [1.0]);
+}
+
+#[test]
 fn damaged_skins_do_not_panic_or_reach_the_renderer() {
     let shape = |skin| shape(skin, VERTEX_DESC, 2, 4).i32(&[0, 0]);
     let whole = skin_partition(VERTEX_DESC, 28);
