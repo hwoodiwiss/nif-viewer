@@ -174,6 +174,9 @@ pub(super) enum Block {
     Node {
         av: AvObject,
         children: Vec<i32>,
+        /// Index of the one child that is drawn, for nodes that choose, such as
+        /// a plant before and after it is picked.
+        shown_child: Option<u32>,
     },
     TriShape {
         av: AvObject,
@@ -1044,7 +1047,8 @@ pub(super) fn parse_blocks(bytes: &[u8]) -> Result<ParsedNif> {
         let parsed: Result<Block> = match type_name {
             "NiNode" | "BSFadeNode" | "BSLeafAnimNode" | "BSOrderedNode" | "BSMultiBoundNode"
             | "BSTreeNode" | "NiBillboardNode" | "BSValueNode" | "BSMasterParticleSystem"
-            | "BSRangeNode" | "BSBlastNode" | "BSDamageStage" | "BSDebrisNode" => {
+            | "BSRangeNode" | "BSBlastNode" | "BSDamageStage" | "BSDebrisNode" | "NiSwitchNode"
+            | "NiLODNode" => {
                 let av = parse_av_object(&mut r, &header);
                 av.and_then(|av| {
                     parse_checkpoint = r.pos();
@@ -1059,8 +1063,17 @@ pub(super) fn parse_blocks(bytes: &[u8]) -> Result<ParsedNif> {
                         children.push(r.i32()?);
                     }
                     // Num Effects (bsver < 130) skipped via resync.
-                    let node = Block::Node { av, children };
-                    Ok(node)
+                    let shown_child = match type_name {
+                        "NiSwitchNode" => Some(parse_switch_index(&mut r, &header)?),
+                        // The first is the most detailed.
+                        "NiLODNode" => Some(0),
+                        _ => None,
+                    };
+                    Ok(Block::Node {
+                        av,
+                        children,
+                        shown_child,
+                    })
                 })
             }
             "BSTriShape" | "BSSubIndexTriShape" | "BSMeshLODTriShape" => {
@@ -1144,6 +1157,16 @@ pub(super) fn parse_blocks(bytes: &[u8]) -> Result<ParsedNif> {
         blocks,
         roots,
     })
+}
+
+/// The rest of a NiSwitchNode after its children.
+fn parse_switch_index(r: &mut Reader<'_>, header: &Header) -> Result<u32> {
+    if header.bs_version < 130 {
+        let num_effects = r.u32()? as usize;
+        r.skip(num_effects.saturating_mul(4))?;
+    }
+    let _switch_flags = r.u16()?;
+    r.u32()
 }
 
 pub(super) fn parse_nif(bytes: &[u8]) -> Result<NifScene> {
@@ -1304,7 +1327,8 @@ fn shape_mesh(blocks: &[Block], skin: i32, own: &MeshData) -> MeshData {
 }
 
 /// Collect the meshes below `block_ref` into the first scene, or into the
-/// second when they or a parent are hidden, such as later damage stages.
+/// second when they or a parent are hidden, such as later damage stages, or are
+/// not the child that a switch shows.
 fn traverse(
     blocks: &[Block],
     block_ref: i32,
@@ -1336,14 +1360,18 @@ fn traverse(
         &mut *shown_scene
     };
     match &blocks[idx] {
-        Block::Node { av, children } => {
+        Block::Node {
+            av,
+            children,
+            shown_child,
+        } => {
             let world = mat_mul(parent, &local_transform(av));
-            for &child in children {
+            for (index, &child) in (0u32..).zip(children) {
                 traverse(
                     blocks,
                     child,
                     &world,
-                    hidden,
+                    hidden || shown_child.is_some_and(|shown| shown != index),
                     visited,
                     [&mut *shown_scene, &mut *hidden_scene],
                 );
