@@ -412,6 +412,10 @@ fn block_details(block: &Block) -> (Option<&str>, Value, Vec<i32>) {
             }
             if let Some(effect) = effect {
                 fields["texture"] = json!(effect.texture);
+                if let Some((color, scale)) = effect.base {
+                    fields["baseColor"] = json!(color);
+                    fields["baseColorScale"] = json!(scale);
+                }
                 if let Some(falloff) = effect.falloff {
                     fields["falloff"] = json!({
                         "start": falloff.start,

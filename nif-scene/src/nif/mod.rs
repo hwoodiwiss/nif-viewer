@@ -3,6 +3,7 @@
 //! Pure Rust, no platform-specific code — compiles for wasm32.
 //! See `docs/nif-format-spec.md` for the format reference.
 
+pub(crate) mod bgsm;
 mod blocks;
 pub mod mat;
 pub mod mesh;
@@ -41,8 +42,8 @@ pub enum Geometry {
 
 #[derive(Debug, Clone)]
 pub struct MaterialInfo {
-    /// Starfield `.mat` path (from shader property Name), normalized
-    /// lowercase, forward slashes.
+    /// Starfield `.mat` or Fallout 4 `.bgsm`/`.bgem` path (from shader property
+    /// Name), normalized lowercase, forward slashes.
     pub mat_path: Option<String>,
     /// Texture set slot 0, the texture of an unlit shader, or the base map of
     /// a Fallout 3-era `NiTexturingProperty` when there is neither.

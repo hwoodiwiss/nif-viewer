@@ -222,7 +222,12 @@ impl Builder<'_> {
                 None => {
                     self.diagnostics
                         .push(format!("material file not found: {}", mat_path));
-                    MatTextureSet::default()
+                    // Fallout 4 models also have a texture set, often the same.
+                    MatTextureSet {
+                        albedo: info.diffuse.clone(),
+                        normal: info.normal.clone(),
+                        ..Default::default()
+                    }
                 }
             },
             None => MatTextureSet {
