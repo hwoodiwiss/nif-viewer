@@ -190,6 +190,8 @@ pub(super) enum Block {
         vertex_desc: u64,
         num_triangles: u32,
         num_vertices: u32,
+        /// BSDynamicTriShape.
+        dynamic: bool,
         mesh: MeshData,
     },
     /// NiTriShape and NiTriStrips.
@@ -782,6 +784,7 @@ fn parse_tri_shape(r: &mut Reader<'_>, header: &Header, dynamic: bool) -> Result
         vertex_desc: desc,
         num_triangles: num_triangles as u32,
         num_vertices: num_vertices as u32,
+        dynamic,
         mesh,
     })
 }
@@ -1417,10 +1420,18 @@ fn traverse(
             skin,
             shader,
             alpha,
+            dynamic,
             mesh,
             ..
         } => {
-            let world = mat_mul(parent, &local_transform(av));
+            // The parts of a face share the space of the head bone. Games place
+            // skinned shapes by their bones, so nothing keeps the shapes' own
+            // transforms consistent: only the head's puts it at head height.
+            let world = if *dynamic && *skin >= 0 {
+                *parent
+            } else {
+                mat_mul(parent, &local_transform(av))
+            };
             let mesh = shape_mesh(blocks, *skin, mesh);
             if mesh
                 .indices

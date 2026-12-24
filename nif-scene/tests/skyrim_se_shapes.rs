@@ -137,12 +137,13 @@ fn skinned(shape_type: &'static str, shape: Out, partition: Out) -> Vec<(&'stati
     ]
 }
 
-fn only_mesh(bytes: &[u8]) -> MeshData {
+/// The mesh, which has to be drawn at `x`.
+fn only_mesh(bytes: &[u8], x: f32) -> MeshData {
     let mut scene = parse_nif(bytes).unwrap();
     assert_eq!(scene.meshes.len(), 1);
     let instance = scene.meshes.remove(0);
     assert_eq!(instance.name, "part");
-    assert_eq!(instance.transform[3], [10.0, 0.0, 0.0, 1.0]);
+    assert_eq!(instance.transform[3], [x, 0.0, 0.0, 1.0]);
     let Geometry::Embedded(mesh) = instance.geometry else {
         panic!("not embedded")
     };
@@ -156,7 +157,7 @@ fn a_skinned_shape_uses_the_geometry_of_its_partitions() {
         &skinned("BSTriShape", shape, skin_partition(VERTEX_DESC, 28)),
         100,
     );
-    let mesh = only_mesh(&bytes);
+    let mesh = only_mesh(&bytes, 10.0);
     assert_eq!(mesh.indices, [0, 1, 2, 1, 3, 2]);
     assert_eq!(mesh.positions[3], [3.0, 0.0, 0.0]);
     assert_eq!(mesh.uvs, [[1.0, 0.5]; 4]);
@@ -178,7 +179,9 @@ fn a_dynamic_shape_has_its_own_positions() {
         shape = shape.f32(&[0.0, 5.0 + i as f32, 0.0, 0.0]);
     }
     let partition = skin_partition(DYNAMIC_DESC, 12);
-    let mesh = only_mesh(&nif(&skinned("BSDynamicTriShape", shape, partition), 100));
+    let bytes = nif(&skinned("BSDynamicTriShape", shape, partition), 100);
+    // Face parts are not moved by their own transform.
+    let mesh = only_mesh(&bytes, 0.0);
     assert_eq!(mesh.indices, [0, 1, 2, 1, 3, 2]);
     assert_eq!(mesh.positions[3], [0.0, 8.0, 0.0]);
     assert_eq!(mesh.uvs.len(), 4);
@@ -189,7 +192,7 @@ fn a_lod_shape_is_read_like_any_other() {
     let shape = vertices(shape(NONE, VERTEX_DESC, 1, 3).i32(&[3 * 28 + 6]), 3, true)
         .u16(&[0, 1, 2])
         .i32(&[0, 1, 0, 0]); // particle data, LOD sizes
-    let mesh = only_mesh(&nif(&[("BSMeshLODTriShape", shape)], 100));
+    let mesh = only_mesh(&nif(&[("BSMeshLODTriShape", shape)], 100), 10.0);
     assert_eq!(mesh.indices, [0, 1, 2]);
     assert_eq!(mesh.positions[2], [2.0, 0.0, 0.0]);
 }
