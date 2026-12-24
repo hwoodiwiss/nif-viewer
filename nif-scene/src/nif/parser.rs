@@ -5,6 +5,7 @@ use std::convert::TryFrom;
 use bitflags::bitflags;
 use log::{debug, info, warn};
 
+use super::bgsm;
 use super::blocks;
 use super::mesh::{parse_mesh_reader, MeshData};
 use super::reader::{NifError, Reader, Result};
@@ -161,11 +162,14 @@ pub(super) struct Segment {
     pub num_triangles: u32,
 }
 
-/// Fields of the Fallout 3-era unlit shaders.
+/// Fields of the unlit shaders.
 #[derive(Debug)]
 pub(super) struct EffectShader {
     pub texture: String,
     pub falloff: Option<Falloff>,
+    /// Base colour and its multiplier, from Skyrim on. Before, these are in the
+    /// `NiMaterialProperty`.
+    pub base: Option<([f32; 4], f32)>,
 }
 
 #[derive(Debug)]
@@ -820,7 +824,8 @@ fn parse_shader_property(r: &mut Reader<'_>, header: &Header, is_lighting: bool)
         texture_set = r.i32()?;
     }
 
-    if is_lighting && (bsver == 100 || bsver == 130) {
+    // The layout is the same in Skyrim LE (83), SE (100) and Fallout 4 (130).
+    if is_lighting && matches!(bsver, 83 | 100 | 130) {
         // Shader Flags 1/2, UV Offset, UV Scale, then Texture Set ref.
         flags = Some([r.u32()?, r.u32()?]);
         r.skip(8 + 8)?;
@@ -829,13 +834,35 @@ fn parse_shader_property(r: &mut Reader<'_>, header: &Header, is_lighting: bool)
         r.skip(12 + 4 + if bsver == 130 { 4 } else { 0 })?;
         clamp_mode = Some(r.u32()?);
     }
+    let mut effect = None;
+    if !is_lighting && matches!(bsver, 83 | 100 | 130) {
+        flags = Some([r.u32()?, r.u32()?]);
+        r.skip(8 + 8)?; // UV offset and scale
+        let texture = r.sized_string()?;
+        clamp_mode = Some(u32::from(r.u8()?));
+        r.skip(3)?; // lighting influence, environment map LOD, unused
+        effect = Some(EffectShader {
+            texture,
+            falloff: Some(parse_falloff(r)?),
+            base: Some(([r.f32()?, r.f32()?, r.f32()?, r.f32()?], r.f32()?)),
+        });
+    }
     // Remainder skipped via block-size resync.
     Ok(Block::Shader {
         net,
         texture_set,
         flags,
         clamp_mode,
-        effect: None,
+        effect,
+    })
+}
+
+fn parse_falloff(r: &mut Reader<'_>) -> Result<Falloff> {
+    Ok(Falloff {
+        start: r.f32()?,
+        stop: r.f32()?,
+        start_opacity: r.f32()?,
+        stop_opacity: r.f32()?,
     })
 }
 
@@ -854,12 +881,7 @@ fn parse_effect_shader(r: &mut Reader<'_>, header: &Header, type_name: &str) -> 
     let (flags, clamp_mode) = parse_legacy_shader(r)?;
     let texture = r.sized_string()?;
     let falloff = if type_name == "BSShaderNoLightingProperty" && header.bs_version > 26 {
-        Some(Falloff {
-            start: r.f32()?,
-            stop: r.f32()?,
-            start_opacity: r.f32()?,
-            stop_opacity: r.f32()?,
-        })
+        Some(parse_falloff(r)?)
     } else {
         None
     };
@@ -868,7 +890,11 @@ fn parse_effect_shader(r: &mut Reader<'_>, header: &Header, type_name: &str) -> 
         texture_set: -1,
         flags: Some(flags),
         clamp_mode: Some(clamp_mode),
-        effect: Some(EffectShader { texture, falloff }),
+        effect: Some(EffectShader {
+            texture,
+            falloff,
+            base: None,
+        }),
     })
 }
 
@@ -1027,7 +1053,9 @@ pub(super) fn parse_blocks(bytes: &[u8]) -> Result<ParsedNif> {
             "BSGeometry" => parse_bs_geometry(&mut r, &header),
             "BSShaderPPLightingProperty" => parse_shader_property(&mut r, &header, true),
             "BSLightingShaderProperty" => parse_shader_property(&mut r, &header, true),
-            "BSEffectShaderProperty" => parse_shader_property(&mut r, &header, false),
+            "BSEffectShaderProperty" => r
+                .bytes(size)
+                .and_then(|data| parse_shader_property(&mut Reader::new(data), &header, false)),
             "BSShaderNoLightingProperty" | "TileShaderProperty" | "SkyShaderProperty"
                 if header.bs_version <= 34 =>
             {
@@ -1146,7 +1174,7 @@ fn legacy_base_texture(blocks: &[Block], properties: &[i32]) -> Option<String> {
 }
 
 /// Shader flags 1, with the same bits from Fallout 3 to Fallout 4, except that
-/// `SHADER_FALLOFF` is only used for Fallout 3-era unlit shaders.
+/// `SHADER_FALLOFF` is only used for unlit shaders.
 const SHADER_VERTEX_ALPHA: u32 = 1 << 3;
 const SHADER_FALLOFF: u32 = 1 << 6;
 /// Single-pass and dynamic decals.
@@ -1185,11 +1213,16 @@ fn material_info(blocks: &[Block], shader: i32, alpha: i32, properties: &[i32]) 
             if !effect.texture.is_empty() {
                 info.diffuse = Some(effect.texture.to_lowercase().replace('\\', "/"));
             }
-            // Painted shadows and dirt have a black emissive colour, with the
-            // wanted colour in their vertices, so black means "no tint".
-            let tint = material
-                .filter(|m| m.emissive != [0.0; 3])
-                .map_or([1.0; 3], |m| m.emissive.map(|c| c * m.emissive_mult));
+            let tint = if let Some(([red, green, blue, alpha], scale)) = effect.base {
+                info.alpha = alpha.clamp(0.0, 1.0);
+                [red, green, blue].map(|c| c * scale)
+            } else {
+                // Painted shadows and dirt have a black emissive colour, with the
+                // wanted colour in their vertices, so black means "no tint".
+                material
+                    .filter(|m| m.emissive != [0.0; 3])
+                    .map_or([1.0; 3], |m| m.emissive.map(|c| c * m.emissive_mult))
+            };
             info.unlit = Some(Unlit {
                 tint,
                 falloff: effect
@@ -1200,6 +1233,8 @@ fn material_info(blocks: &[Block], shader: i32, alpha: i32, properties: &[i32]) 
         let norm = net.name.to_lowercase().replace('\\', "/");
         if norm.ends_with(".mat") {
             info.mat_path = Some(norm);
+        } else if bgsm::is_material(&norm) {
+            info.mat_path = Some(bgsm::material_path(&norm));
         }
         if let Some(Block::TextureSet { textures }) = usize::try_from(*texture_set)
             .ok()

@@ -14,9 +14,13 @@ pub struct MatTextureSet {
     pub ao: Option<String>,
 }
 
-/// Scan a Starfield `.mat` JSON blob for `FileName` string values, returning
-/// the first path found for each conventional suffix (case-insensitive).
+/// Texture paths of a material file. Fallout 4 `.bgsm` and `.bgem` name them by
+/// slot. A Starfield `.mat` JSON blob is scanned for `FileName` string values,
+/// taking the first for each conventional suffix (case-insensitive).
 pub fn extract_mat_texture_set(json_bytes: &[u8]) -> MatTextureSet {
+    if let Some(set) = super::bgsm::texture_set(json_bytes) {
+        return set;
+    }
     let mut set = MatTextureSet::default();
     let value: Value = match serde_json::from_slice(json_bytes) {
         Ok(v) => v,

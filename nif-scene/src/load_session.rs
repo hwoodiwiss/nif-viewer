@@ -85,7 +85,7 @@ impl LoadSession {
         Ok(())
     }
 
-    /// Mark a file complete. Completed `.mat` files are scanned immediately
+    /// Mark a file complete. Completed material files are scanned immediately
     /// for `.dds` texture references, which become newly required paths.
     pub fn file_end(&mut self, path: &str) -> Result<(), String> {
         let norm = normalize_path(path);
@@ -94,7 +94,7 @@ impl LoadSession {
             .remove(&norm)
             .ok_or_else(|| format!("no file in progress for '{norm}'"))?;
 
-        if norm.ends_with(".mat") {
+        if norm.ends_with(".mat") || nif::bgsm::is_material(&norm) {
             let set = nif::extract_mat_texture_set(&bytes);
             let all = set
                 .albedo
