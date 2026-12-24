@@ -8,6 +8,7 @@ use log::{debug, info, warn};
 use super::blocks;
 use super::mesh::{parse_mesh_reader, MeshData};
 use super::reader::{NifError, Reader, Result};
+use super::skin;
 use super::{Falloff, Geometry, MaterialInfo, NifMeshInstance, NifScene, Unlit};
 
 const NIF_VERSION: u32 = 0x1402_0007;
@@ -211,6 +212,16 @@ pub(super) enum Block {
         alpha: i32,
         lods: Vec<GeoLod>,
         geo: GeoSource,
+    },
+    /// NiSkinInstance and BSDismemberSkinInstance.
+    SkinInstance {
+        data: i32,
+        partition: i32,
+    },
+    SkinPartition {
+        num_partitions: u32,
+        /// Skyrim SE only.
+        mesh: MeshData,
     },
     Shader {
         net: ObjectNet,
@@ -624,7 +635,95 @@ fn tri_data_to_geometry(b: &Block) -> Option<Geometry> {
     }
 }
 
-fn parse_tri_shape(r: &mut Reader<'_>, header: &Header) -> Result<Block> {
+/// Vertices packed as `desc` (`BSVertexDesc`) says, without any indices.
+pub(super) fn parse_vertices(
+    r: &mut Reader<'_>,
+    desc: u64,
+    num_vertices: usize,
+    bsver: u32,
+) -> Result<MeshData> {
+    let mut mesh = MeshData::default();
+    let stride = ((desc & 0xF) as usize) * 4;
+    let mut a = ((desc >> 44) & 0xFFF) as u32;
+    if bsver == 100 {
+        a |= 0x400; // SSE: always full-precision positions
+    }
+    let base = r.pos();
+    for i in 0..num_vertices {
+        r.seek(base + i * stride)?;
+        let mut bitangent = [0.0f32; 3];
+        let mut has_bitangent = false;
+        if (a & 0x401) == 0x401 {
+            mesh.positions.push([r.f32()?, r.f32()?, r.f32()?]);
+            if (a & 0x10) != 0 {
+                bitangent[0] = r.f32()?;
+                has_bitangent = true;
+            } else {
+                r.skip(4)?;
+            }
+        } else if (a & 0x401) == 0x001 {
+            mesh.positions.push([r.f16()?, r.f16()?, r.f16()?]);
+            if (a & 0x10) != 0 {
+                bitangent[0] = r.f16()?;
+                has_bitangent = true;
+            } else {
+                r.skip(2)?;
+            }
+        }
+        if (a & 0x2) != 0 {
+            mesh.uvs.push([r.f16()?, r.f16()?]);
+        }
+        let mut normal = [0.0f32; 3];
+        if (a & 0x8) != 0 {
+            normal = [
+                unpack_normbyte(r.u8()?),
+                unpack_normbyte(r.u8()?),
+                unpack_normbyte(r.u8()?),
+            ];
+            mesh.normals.push(normal);
+            bitangent[1] = unpack_normbyte(r.u8()?);
+        }
+        if (a & 0x18) == 0x18 {
+            let tangent = [
+                unpack_normbyte(r.u8()?),
+                unpack_normbyte(r.u8()?),
+                unpack_normbyte(r.u8()?),
+            ];
+            bitangent[2] = unpack_normbyte(r.u8()?);
+            // w = sign of dot(bitangent, cross(normal, tangent)), default 1.0
+            let w = if has_bitangent {
+                let cx = normal[1] * tangent[2] - normal[2] * tangent[1];
+                let cy = normal[2] * tangent[0] - normal[0] * tangent[2];
+                let cz = normal[0] * tangent[1] - normal[1] * tangent[0];
+                let dot = bitangent[0] * cx + bitangent[1] * cy + bitangent[2] * cz;
+                if dot < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            mesh.tangents.push([tangent[0], tangent[1], tangent[2], w]);
+        }
+        if (a & 0x20) != 0 {
+            let b = r.bytes(4)?;
+            mesh.colors.push([
+                b[0] as f32 / 255.0,
+                b[1] as f32 / 255.0,
+                b[2] as f32 / 255.0,
+                b[3] as f32 / 255.0,
+            ]);
+        }
+        // Skinning / eye data skipped via stride-based reseek.
+    }
+    r.seek(base + num_vertices * stride)?;
+    Ok(mesh)
+}
+
+/// BSTriShape and the types that add fields to its end. `dynamic` is for
+/// BSDynamicTriShape.
+fn parse_tri_shape(r: &mut Reader<'_>, header: &Header, dynamic: bool) -> Result<Block> {
     let bsver = header.bs_version;
     let av = parse_av_object(r, header)?;
     r.skip(16)?; // bounding sphere
@@ -646,87 +745,28 @@ fn parse_tri_shape(r: &mut Reader<'_>, header: &Header) -> Result<Block> {
 
     let mut mesh = MeshData::default();
     if data_size > 0 {
-        let stride = ((desc & 0xF) as usize) * 4;
-        let mut a = ((desc >> 44) & 0xFFF) as u32;
-        if bsver == 100 {
-            a |= 0x400; // SSE: always full-precision positions
-        }
-        let base = r.pos();
-        for i in 0..num_vertices {
-            r.seek(base + i * stride)?;
-            let mut bitangent = [0.0f32; 3];
-            let mut has_bitangent = false;
-            if (a & 0x401) == 0x401 {
-                mesh.positions.push([r.f32()?, r.f32()?, r.f32()?]);
-                if (a & 0x10) != 0 {
-                    bitangent[0] = r.f32()?;
-                    has_bitangent = true;
-                } else {
-                    r.skip(4)?;
-                }
-            } else if (a & 0x401) == 0x001 {
-                mesh.positions.push([r.f16()?, r.f16()?, r.f16()?]);
-                if (a & 0x10) != 0 {
-                    bitangent[0] = r.f16()?;
-                    has_bitangent = true;
-                } else {
-                    r.skip(2)?;
-                }
-            }
-            if (a & 0x2) != 0 {
-                mesh.uvs.push([r.f16()?, r.f16()?]);
-            }
-            let mut normal = [0.0f32; 3];
-            if (a & 0x8) != 0 {
-                normal = [
-                    unpack_normbyte(r.u8()?),
-                    unpack_normbyte(r.u8()?),
-                    unpack_normbyte(r.u8()?),
-                ];
-                mesh.normals.push(normal);
-                bitangent[1] = unpack_normbyte(r.u8()?);
-            }
-            if (a & 0x18) == 0x18 {
-                let tangent = [
-                    unpack_normbyte(r.u8()?),
-                    unpack_normbyte(r.u8()?),
-                    unpack_normbyte(r.u8()?),
-                ];
-                bitangent[2] = unpack_normbyte(r.u8()?);
-                // w = sign of dot(bitangent, cross(normal, tangent)), default 1.0
-                let w = if has_bitangent {
-                    let cx = normal[1] * tangent[2] - normal[2] * tangent[1];
-                    let cy = normal[2] * tangent[0] - normal[0] * tangent[2];
-                    let cz = normal[0] * tangent[1] - normal[1] * tangent[0];
-                    let dot = bitangent[0] * cx + bitangent[1] * cy + bitangent[2] * cz;
-                    if dot < 0.0 {
-                        -1.0
-                    } else {
-                        1.0
-                    }
-                } else {
-                    1.0
-                };
-                mesh.tangents.push([tangent[0], tangent[1], tangent[2], w]);
-            }
-            if (a & 0x20) != 0 {
-                let b = r.bytes(4)?;
-                mesh.colors.push([
-                    b[0] as f32 / 255.0,
-                    b[1] as f32 / 255.0,
-                    b[2] as f32 / 255.0,
-                    b[3] as f32 / 255.0,
-                ]);
-            }
-            // Skinning / eye data skipped via stride-based reseek.
-        }
-        r.seek(base + num_vertices * stride)?;
+        mesh = parse_vertices(r, desc, num_vertices, bsver)?;
         mesh.indices.reserve(num_triangles * 3);
         for _ in 0..num_triangles * 3 {
             mesh.indices.push(r.u16()? as u32);
         }
     }
-    // SSE particle data (if any) is skipped by the caller's block-size resync.
+    if dynamic {
+        let particle_data_size = r.u32()?;
+        if particle_data_size > 0 {
+            r.skip(num_vertices * 12 + num_triangles * 6)?;
+        }
+        // Positions that change at run time, such as those of a face, are kept
+        // apart from the other attributes. The fourth value is a bitangent's.
+        let count = r.u32()? as usize / 16;
+        mesh.positions.clear();
+        for _ in 0..count {
+            mesh.positions.push([r.f32()?, r.f32()?, r.f32()?]);
+            r.skip(4)?;
+        }
+    }
+    // Other SSE particle data and LOD sizes are skipped by the caller's
+    // block-size resync.
     Ok(Block::TriShape {
         av,
         skin,
@@ -1023,7 +1063,13 @@ pub(super) fn parse_blocks(bytes: &[u8]) -> Result<ParsedNif> {
                     Ok(node)
                 })
             }
-            "BSTriShape" | "BSSubIndexTriShape" => parse_tri_shape(&mut r, &header),
+            "BSTriShape" | "BSSubIndexTriShape" | "BSMeshLODTriShape" => {
+                parse_tri_shape(&mut r, &header, false)
+            }
+            "BSDynamicTriShape" => parse_tri_shape(&mut r, &header, true),
+            "NiSkinInstance" | "BSDismemberSkinInstance" | "NiSkinPartition" => r
+                .bytes(size)
+                .and_then(|data| skin::parse(type_name, data, &header)),
             "BSGeometry" => parse_bs_geometry(&mut r, &header),
             "BSShaderPPLightingProperty" => parse_shader_property(&mut r, &header, true),
             "BSLightingShaderProperty" => parse_shader_property(&mut r, &header, true),
@@ -1236,6 +1282,27 @@ fn material_info(blocks: &[Block], shader: i32, alpha: i32, properties: &[i32]) 
     info
 }
 
+/// A shape's own geometry, or that of its skin partition when it has none.
+fn shape_mesh(blocks: &[Block], skin: i32, own: &MeshData) -> MeshData {
+    if !own.indices.is_empty() {
+        return own.clone();
+    }
+    let Some(Block::SkinInstance { partition, .. }) = get_block(blocks, skin) else {
+        return own.clone();
+    };
+    let Some(Block::SkinPartition { mesh, .. }) = get_block(blocks, *partition) else {
+        return own.clone();
+    };
+    let mut mesh = mesh.clone();
+    if !own.positions.is_empty() {
+        // BSDynamicTriShape. The stored tangents lack their handedness, so
+        // leave them to be generated.
+        mesh.positions = own.positions.clone();
+        mesh.tangents.clear();
+    }
+    mesh
+}
+
 /// Collect the meshes below `block_ref` into the first scene, or into the
 /// second when they or a parent are hidden, such as later damage stages.
 fn traverse(
@@ -1284,16 +1351,29 @@ fn traverse(
         }
         Block::TriShape {
             av,
+            skin,
             shader,
             alpha,
             mesh,
             ..
         } => {
             let world = mat_mul(parent, &local_transform(av));
+            let mesh = shape_mesh(blocks, *skin, mesh);
+            if mesh
+                .indices
+                .iter()
+                .any(|&i| i as usize >= mesh.positions.len())
+            {
+                warn!(
+                    "mesh '{}' has an out-of-range vertex index; skipping",
+                    av.name()
+                );
+                return;
+            }
             scene.meshes.push(NifMeshInstance {
                 name: av.name().to_string(),
                 transform: world,
-                geometry: Geometry::Embedded(mesh.clone()),
+                geometry: Geometry::Embedded(mesh),
                 material: material_info(blocks, *shader, *alpha, &av.properties),
             });
         }

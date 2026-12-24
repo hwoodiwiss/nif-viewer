@@ -363,6 +363,27 @@ fn block_details(block: &Block) -> (Option<&str>, Value, Vec<i32>) {
                 refs,
             )
         }
+        Block::SkinInstance { data, partition } => {
+            let mut refs = Vec::new();
+            push_refs(&mut refs, &[*data, *partition]);
+            (
+                None,
+                json!({ "dataRef": data, "partitionRef": partition }),
+                refs,
+            )
+        }
+        Block::SkinPartition {
+            num_partitions,
+            mesh,
+        } => (
+            None,
+            json!({
+                "numPartitions": num_partitions,
+                "numVertices": mesh.positions.len(),
+                "numTriangles": mesh.indices.len() / 3,
+            }),
+            Vec::new(),
+        ),
         Block::Shader {
             net,
             texture_set,
