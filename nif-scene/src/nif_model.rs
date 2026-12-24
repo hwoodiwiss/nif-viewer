@@ -142,7 +142,11 @@ pub fn build_model(scene: &NifScene) -> anyhow::Result<BuiltModel> {
             generate_tangents(&positions, &normals, &uvs, &data.indices)
         };
         let colors = if data.colors.len() == n {
-            data.colors.clone()
+            // Some of Skyrim's own meshes have NaN colours; draw them white.
+            data.colors
+                .iter()
+                .map(|&c| if finite(&[c]) { c } else { [1.0; 4] })
+                .collect()
         } else {
             vec![[1.0; 4]; n]
         };
@@ -259,6 +263,7 @@ pub fn lookup_file<'a>(files: &'a HashMap<String, Vec<u8>>, path: &str) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::mesh::VertexAttributeValues;
     use crate::nif::{MeshData, NifMeshInstance};
 
     fn triangle(edit: impl FnOnce(&mut MeshData)) -> NifScene {
@@ -298,6 +303,20 @@ mod tests {
         }
         assert_eq!(built.bounds.min(), Vec3::new(5.0, 0.0, -1.0).into());
         assert_eq!(built.bounds.max(), Vec3::new(6.0, 0.0, 0.0).into());
+    }
+
+    #[test]
+    fn non_finite_colours_become_white() {
+        let built = build_model(&triangle(|m| {
+            m.colors = vec![[0.5; 4], [f32::NAN, 0.0, 0.0, 1.0], [0.25; 4]];
+        }))
+        .unwrap();
+        let Some(VertexAttributeValues::Float32x4(colors)) =
+            built.meshes[0].mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("no colours")
+        };
+        assert_eq!(colors, &[[0.5; 4], [1.0; 4], [0.25; 4]]);
     }
 
     #[test]

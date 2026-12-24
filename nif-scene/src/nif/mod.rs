@@ -8,6 +8,7 @@ pub mod mat;
 pub mod mesh;
 mod parser;
 pub mod reader;
+mod skin;
 mod structure;
 
 pub use mat::{extract_mat_texture_set, extract_mat_textures, MatTextureSet};

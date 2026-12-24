@@ -228,14 +228,18 @@ fn rigid_body_fields(body: &RigidBody) -> Value {
 /// Per-block (name, fields, children).
 fn block_details(block: &Block) -> (Option<&str>, Value, Vec<i32>) {
     match block {
-        Block::Node { av, children } => {
+        Block::Node {
+            av,
+            children,
+            shown_child,
+        } => {
             let mut refs = av_children(av);
             push_refs(&mut refs, children);
-            (
-                Some(av.name()),
-                merge(av_fields(av), json!({ "childRefs": children })),
-                refs,
-            )
+            let mut fields = json!({ "childRefs": children });
+            if let Some(index) = shown_child {
+                fields["shownChild"] = json!(index);
+            }
+            (Some(av.name()), merge(av_fields(av), fields), refs)
         }
         Block::TriShape {
             av,
@@ -363,6 +367,27 @@ fn block_details(block: &Block) -> (Option<&str>, Value, Vec<i32>) {
                 refs,
             )
         }
+        Block::SkinInstance { data, partition } => {
+            let mut refs = Vec::new();
+            push_refs(&mut refs, &[*data, *partition]);
+            (
+                None,
+                json!({ "dataRef": data, "partitionRef": partition }),
+                refs,
+            )
+        }
+        Block::SkinPartition {
+            num_partitions,
+            mesh,
+        } => (
+            None,
+            json!({
+                "numPartitions": num_partitions,
+                "numVertices": mesh.positions.len(),
+                "numTriangles": mesh.indices.len() / 3,
+            }),
+            Vec::new(),
+        ),
         Block::Shader {
             net,
             texture_set,
