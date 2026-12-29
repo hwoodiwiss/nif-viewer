@@ -297,6 +297,7 @@ pub async fn check_adapter() -> Result<(), String> {
     let settings = wgpu_settings();
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = settings.backends.unwrap_or(Backends::all());
+    descriptor.flags = settings.instance_flags;
     wgpu::Instance::new(descriptor)
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: settings.power_preference,
