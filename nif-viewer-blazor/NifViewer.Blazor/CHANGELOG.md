@@ -1,5 +1,16 @@
 # NifViewer.Blazor changelog
 
+## Unreleased
+
+No C#, JavaScript or WASM API changes.
+
+- Textures load faster and take less memory: BC1, BC2, BC3, BC5 and BC7 files are given to
+  the GPU as they are. They are still decoded on devices that cannot sample them.
+- **Behaviour:** the smaller versions stored in those files are used at a distance, which
+  removes most speckling.
+- Fixed surfaces in the same place showing a different one from load to load. The last in
+  the file now shows.
+
 ## 0.1.0-preview.15
 
 No API changes.

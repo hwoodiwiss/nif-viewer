@@ -114,7 +114,13 @@ fn fragment(in: Varyings) -> @location(0) vec4<f32> {
     );
     let diffuse = textureSample(t_diffuse, s_diffuse, in.uv);
     let albedo_sample = diffuse * material.base_color_factor * vertex_color;
-    let normal_sample = textureSample(t_normal, s_normal, in.uv);
+    var normal_sample = textureSample(t_normal, s_normal, in.uv).xyz;
+    // Two-channel normal maps have no blue. In others, zero would point
+    // straight into the surface.
+    if (normal_sample.z == 0.0) {
+        let xy = normal_sample.xy * 2.0 - 1.0;
+        normal_sample.z = sqrt(max(1.0 - dot(xy, xy), 0.0)) * 0.5 + 0.5;
+    }
     let orm = textureSample(t_orm, s_orm, in.uv);
 
     var alpha = albedo_sample.a;
@@ -145,7 +151,7 @@ fn fragment(in: Varyings) -> @location(0) vec4<f32> {
         let radiance = lights.directional_lights[0].color.rgb;
 
         // Normal maps are tangent space, +Y, encoded as n * 0.5 + 0.5.
-        let n = normalize(normal_sample.xyz * 2.0 - 1.0);
+        let n = normalize(normal_sample * 2.0 - 1.0);
         let l = normalize(vec3<f32>(
             dot(in.world_tangent, to_light),
             dot(in.world_bitangent, to_light),

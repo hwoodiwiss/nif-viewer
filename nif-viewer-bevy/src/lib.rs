@@ -5,6 +5,7 @@
 //! windowed app; [`headless::HeadlessViewer`] renders offscreen. Hosts with
 //! their own Bevy app can add [`ViewerPlugin`] after `DefaultPlugins`.
 
+mod draw_order;
 mod first_frame;
 mod gamepad;
 mod handle;
@@ -24,11 +25,12 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::render::error_handler::{ErrorType, RenderErrorHandler, RenderErrorPolicy};
 use bevy::render::renderer::RenderDevice;
-use bevy::render::settings::{Backends, WgpuSettings};
+use bevy::render::settings::{Backends, WgpuFeatures, WgpuSettings};
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 use bevy::render::RenderPlugin;
 use bevy::window::PrimaryWindow;
 use bevy::winit::WinitSettings;
+use nif_scene::textures::decompress;
 use nif_scene::{BethesdaMaterial, BethesdaMaterialPlugin, NifModel};
 
 pub use bevy;
@@ -39,10 +41,11 @@ pub use main_pass::SinglePass;
 pub use navigation::{NavigationCamera, NavigationMode};
 pub use panel::{ControlPanelPlugin, PanelVisible};
 
+use draw_order::{DrawOrder, DrawOrderPlugin};
 use first_frame::{AwaitedModel, FirstFramePlugin};
 use handle::PendingScene;
 use main_pass::SinglePassPlugin;
-use navigation::ModelBounds;
+use navigation::{turned, ModelBounds};
 
 /// Save the next frame as `screenshot_NNNN_frame_output.png`: to the working
 /// directory natively, as a download in the browser. Backspace sends it too.
@@ -74,7 +77,12 @@ impl Plugin for ViewerPlugin {
             .insert_resource(ClearColor(Color::BLACK))
             .insert_resource(RenderErrorHandler(stop_on_render_error))
             .add_message::<SaveScreenshot>()
-            .add_plugins((BethesdaMaterialPlugin, FirstFramePlugin, SinglePassPlugin))
+            .add_plugins((
+                BethesdaMaterialPlugin,
+                DrawOrderPlugin,
+                FirstFramePlugin,
+                SinglePassPlugin,
+            ))
             .add_systems(Startup, (setup, lightbox::setup_lightbox))
             .add_systems(
                 Update,
@@ -196,6 +204,21 @@ fn check_limits(model: &NifModel, device: &RenderDevice) -> Result<(), String> {
     Ok(())
 }
 
+/// Decode compressed textures if the GPU cannot, as on many phones.
+fn adapt_textures(model: &mut NifModel, device: &RenderDevice) -> Result<(), String> {
+    if device
+        .features()
+        .contains(WgpuFeatures::TEXTURE_COMPRESSION_BC)
+    {
+        return Ok(());
+    }
+    for image in &mut model.images {
+        decompress(&mut image.image)
+            .map_err(|e| format!("failed to decode {}: {}", image.path, e))?;
+    }
+    Ok(())
+}
+
 #[derive(SystemParam)]
 struct DisplayedModel<'w, 's> {
     device: Res<'w, RenderDevice>,
@@ -203,7 +226,10 @@ struct DisplayedModel<'w, 's> {
     images: ResMut<'w, Assets<Image>>,
     materials: ResMut<'w, Assets<BethesdaMaterial>>,
     awaited: ResMut<'w, AwaitedModel>,
+    order: ResMut<'w, DrawOrder>,
     root: Local<'s, Option<Entity>>,
+    current:
+        Query<'w, 's, (&'static ModelBounds, &'static mut Transform), Without<NavigationCamera>>,
 }
 
 fn apply_commands(
@@ -216,13 +242,17 @@ fn apply_commands(
     mut camera: Single<(&mut NavigationCamera, &mut Transform)>,
 ) {
     let queued = handle.take_commands();
+    let mut rotation = queued.model_rotation;
     if let Some(PendingScene {
         ticket,
-        model,
+        mut model,
         frame_camera,
     }) = queued.scene
     {
-        match check_limits(&model, &displayed.device) {
+        let rotation = rotation.take().unwrap_or_default();
+        let fits = check_limits(&model, &displayed.device)
+            .and_then(|()| adapt_textures(&mut model, &displayed.device));
+        match fits {
             Ok(()) => {
                 let bounds = ModelBounds {
                     center: model.bounds.center.into(),
@@ -238,7 +268,13 @@ fn apply_commands(
                     &mut displayed.images,
                     &mut displayed.materials,
                 );
-                commands.entity(spawned.root).insert(bounds);
+                commands
+                    .entity(spawned.root)
+                    .insert((bounds, turned(&bounds, rotation)));
+                for &entity in &spawned.entities {
+                    commands.entity(entity).insert(draw_order::OWN_DRAW_CALL);
+                }
+                *displayed.order = DrawOrder::new(&spawned);
                 *displayed.awaited = AwaitedModel::new(ticket, &spawned);
                 if let Some(previous) = displayed.root.replace(spawned.root) {
                     commands.entity(previous).despawn();
@@ -249,6 +285,11 @@ fn apply_commands(
                 log::error!("scene upload failed: {}", error);
                 handle.emit(ViewerEvent::SceneFailed { ticket, error });
             }
+        }
+    }
+    if let Some(rotation) = rotation {
+        for (bounds, mut transform) in &mut displayed.current {
+            *transform = turned(bounds, rotation);
         }
     }
     if let Some(speed) = queued.camera_speed {

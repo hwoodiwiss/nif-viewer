@@ -78,6 +78,7 @@ pub(crate) struct PendingScene {
 #[derive(Default)]
 pub(crate) struct Commands {
     pub scene: Option<PendingScene>,
+    pub model_rotation: Option<Quat>,
     pub camera_speed: Option<f32>,
     pub light: Option<LightSettings>,
     pub lightbox: Option<bool>,
@@ -135,6 +136,8 @@ impl ViewerHandle {
     pub fn replace_scene(&self, model: NifModel, frame_camera: bool) -> LoadTicket {
         let mut shared = self.lock();
         let ticket = shared.next_ticket;
+        // It was meant for the previous model.
+        shared.commands.model_rotation = None;
         shared.next_ticket += 1;
         if let Some(old) = shared.commands.scene.replace(PendingScene {
             ticket,
@@ -147,6 +150,14 @@ impl ViewerHandle {
             );
         }
         ticket
+    }
+
+    /// Turn the current model about the centre of its bounds, replacing any
+    /// turn or move since it was loaded. A frame rendered after this shows it,
+    /// so one model can be captured from several sides. New models start
+    /// unturned, except for a call after [`ViewerHandle::replace_scene`].
+    pub fn set_model_rotation(&self, rotation: Quat) {
+        self.lock().commands.model_rotation = Some(rotation);
     }
 
     pub fn set_camera_speed(&self, speed: f32) {

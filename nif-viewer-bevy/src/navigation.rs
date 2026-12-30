@@ -301,6 +301,11 @@ pub(crate) fn navigate_camera(
     }
 }
 
+/// The placement of a model turned about its centre and not moved.
+pub(crate) fn turned(bounds: &ModelBounds, rotation: Quat) -> Transform {
+    Transform::from_translation(bounds.center - rotation * bounds.center).with_rotation(rotation)
+}
+
 /// Turn the model around its centre as if dragging its front surface.
 /// `angles` are radians to the right and down, as seen by the camera.
 fn rotate_model(model: &mut Transform, center: Vec3, camera: &Transform, angles: Vec2) {
