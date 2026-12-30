@@ -1365,8 +1365,8 @@ fn shape_mesh(blocks: &[Block], skin: i32, own: &MeshData) -> MeshData {
 }
 
 /// Collect the meshes below `block_ref` into the first scene, or into the
-/// second when they or a parent are hidden, such as later damage stages, or are
-/// not the child that a switch shows.
+/// second when they or a parent are hidden, such as later damage stages, are not
+/// the child that a switch shows, or have no shader.
 fn traverse(
     blocks: &[Block],
     block_ref: i32,
@@ -1385,10 +1385,14 @@ fn traverse(
     visited[idx] = true;
     let hidden = parent_hidden
         || match &blocks[idx] {
-            Block::Node { av, .. }
-            | Block::TriShape { av, .. }
-            | Block::TriGeometry { av, .. }
-            | Block::Geometry { av, .. } => av.flags.contains(AvFlags::HIDDEN),
+            // Without a shader the game draws nothing. Particles start from such
+            // shapes, and mods remove the shader to hide a part they do not want.
+            Block::TriShape { av, shader, .. } => {
+                av.flags.contains(AvFlags::HIDDEN) || get_block(blocks, *shader).is_none()
+            }
+            Block::Node { av, .. } | Block::TriGeometry { av, .. } | Block::Geometry { av, .. } => {
+                av.flags.contains(AvFlags::HIDDEN)
+            }
             _ => false,
         };
     let [shown_scene, hidden_scene] = scenes;
