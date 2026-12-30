@@ -10,6 +10,8 @@ No C#, JavaScript or WASM API changes.
   removes most speckling.
 - Fixed surfaces in the same place showing a different one from load to load. The last in
   the file now shows.
+- Fixed grey panels over some Skyrim Special Edition and Fallout 4 models. Parts without a
+  shader, which the games do not draw, are now left out.
 
 ## 0.1.0-preview.15
 
