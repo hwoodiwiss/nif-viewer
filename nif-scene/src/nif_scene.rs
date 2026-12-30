@@ -7,8 +7,8 @@ use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 use bevy::render::render_resource::{BlendFactor, TextureFormat};
 
-use crate::materials::{texture, BethesdaMaterial, Blend};
-use crate::textures::{decode_dds_rgba8, pack_orm, Rgba8Image};
+use crate::materials::{block_texture, texture, BethesdaMaterial, Blend};
+use crate::textures::{dds_blocks, decode_dds_rgba8, pack_orm, ImageError, Rgba8Image};
 
 use crate::nif::{MatTextureSet, MaterialInfo};
 use crate::nif_model::{build_model, lookup_file, material_texture_hints, BuiltMesh, BuiltModel};
@@ -16,6 +16,8 @@ use crate::nif_model::{build_model, lookup_file, material_texture_hints, BuiltMe
 pub struct NifImage {
     /// NIF resource path, or "ORM" for packed occlusion/roughness/metalness.
     pub path: String,
+    /// Block-compressed if the file is in a format GPUs can sample. Use
+    /// [`decompress`](crate::textures::decompress) for those that cannot.
     pub image: Image,
 }
 
@@ -48,6 +50,8 @@ pub struct NifModel {
 /// removes the model and frees its assets.
 pub struct SpawnedNif {
     pub root: Entity,
+    /// One per mesh, in the order of [`NifModel::meshes`].
+    pub entities: Vec<Entity>,
     pub meshes: Vec<AssetId<Mesh>>,
     pub materials: Vec<AssetId<BethesdaMaterial>>,
 }
@@ -95,18 +99,21 @@ impl NifModel {
             ))
             .id();
         let mut mesh_ids = Vec::with_capacity(self.meshes.len());
+        let mut entities = Vec::with_capacity(self.meshes.len());
         for built in self.meshes {
             let mesh = meshes.add(built.mesh);
             mesh_ids.push(mesh.id());
-            commands.spawn((
+            let entity = commands.spawn((
                 Name::new(built.name),
                 Mesh3d(mesh),
                 MeshMaterial3d(materials[built.material].clone()),
                 ChildOf(root),
             ));
+            entities.push(entity.id());
         }
         SpawnedNif {
             root,
+            entities,
             meshes: mesh_ids,
             materials: materials.iter().map(|m| m.id()).collect(),
         }
@@ -143,6 +150,19 @@ enum Role {
     Normal,
 }
 
+/// The image as it is in the file if a GPU can sample it, otherwise RGBA8.
+fn convert_texture(bytes: &[u8], role: Role, wrap: [bool; 2]) -> Result<Image, ImageError> {
+    if let Some(blocks) = dds_blocks(bytes, role == Role::Albedo) {
+        return Ok(block_texture(blocks, wrap));
+    }
+    let format = match role {
+        Role::Normal => TextureFormat::Rgba8Unorm,
+        Role::Albedo => TextureFormat::Rgba8UnormSrgb,
+    };
+    let image = decode_dds_rgba8(bytes, role == Role::Normal)?;
+    Ok(texture(image, format, wrap))
+}
+
 struct Builder<'a> {
     files: &'a HashMap<String, Vec<u8>>,
     images: Vec<NifImage>,
@@ -168,14 +188,8 @@ impl Builder<'_> {
                     .push(format!("texture not found: {}", path));
                 None
             }
-            Some(bytes) => match decode_dds_rgba8(bytes, role == Role::Normal) {
-                Ok(img) => {
-                    let format = match role {
-                        Role::Normal => TextureFormat::Rgba8Unorm,
-                        Role::Albedo => TextureFormat::Rgba8UnormSrgb,
-                    };
-                    Some(self.push_image(path.clone(), img, format, wrap))
-                }
+            Some(bytes) => match convert_texture(bytes, role, wrap) {
+                Ok(image) => Some(self.push_image(path.clone(), image)),
                 Err(e) => {
                     self.diagnostics
                         .push(format!("failed to decode {}: {}", path, e));
@@ -187,17 +201,8 @@ impl Builder<'_> {
         image
     }
 
-    fn push_image(
-        &mut self,
-        path: String,
-        image: Rgba8Image,
-        format: TextureFormat,
-        wrap: [bool; 2],
-    ) -> usize {
-        self.images.push(NifImage {
-            path,
-            image: texture(image, format, wrap),
-        });
+    fn push_image(&mut self, path: String, image: Image) -> usize {
+        self.images.push(NifImage { path, image });
         self.images.len() - 1
     }
 
@@ -268,9 +273,7 @@ impl Builder<'_> {
             let orm = pack_orm(ao.as_ref(), rough.as_ref(), metal.as_ref());
             Some(self.push_image(
                 "ORM".to_string(),
-                orm,
-                TextureFormat::Rgba8Unorm,
-                info.wrap,
+                texture(orm, TextureFormat::Rgba8Unorm, info.wrap),
             ))
         } else {
             None

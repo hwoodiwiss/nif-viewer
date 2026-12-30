@@ -11,7 +11,7 @@ use bevy::render::render_resource::{
 };
 use bevy::shader::ShaderRef;
 
-use crate::textures::{Rgba8Image, DEFAULT_ORM};
+use crate::textures::{BlockImage, Rgba8Image, DEFAULT_ORM};
 
 const SHADER_PATH: &str = "embedded://nif_scene/bethesda_pbr.wesl";
 
@@ -215,9 +215,7 @@ impl Plugin for BethesdaMaterialPlugin {
     }
 }
 
-/// A single-mip Bevy image with the sampling NIF textures use. `wrap` repeats
-/// it across U and V.
-pub(crate) fn texture(image: Rgba8Image, format: TextureFormat, wrap: [bool; 2]) -> Image {
+fn sampler(wrap: [bool; 2]) -> ImageSamplerDescriptor {
     let [address_mode_u, address_mode_v] = wrap.map(|wrap| {
         if wrap {
             ImageAddressMode::Repeat
@@ -225,6 +223,18 @@ pub(crate) fn texture(image: Rgba8Image, format: TextureFormat, wrap: [bool; 2])
             ImageAddressMode::ClampToEdge
         }
     });
+    ImageSamplerDescriptor {
+        address_mode_u,
+        address_mode_v,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Nearest,
+        ..Default::default()
+    }
+}
+
+/// A single-mip Bevy image with the sampling NIF textures use. `wrap` repeats
+/// it across U and V.
+pub(crate) fn texture(image: Rgba8Image, format: TextureFormat, wrap: [bool; 2]) -> Image {
     let mut texture = Image::new(
         Extent3d {
             width: image.width,
@@ -236,12 +246,30 @@ pub(crate) fn texture(image: Rgba8Image, format: TextureFormat, wrap: [bool; 2])
         format,
         RenderAssetUsages::RENDER_WORLD,
     );
-    texture.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u,
-        address_mode_v,
-        mag_filter: ImageFilterMode::Linear,
-        min_filter: ImageFilterMode::Nearest,
-        ..Default::default()
-    });
+    texture.sampler = ImageSampler::Descriptor(sampler(wrap));
+    texture
+}
+
+/// Like [`texture`], for compressed data. Blends between mip levels if there
+/// are any.
+pub(crate) fn block_texture(image: BlockImage, wrap: [bool; 2]) -> Image {
+    let mut texture = Image::new_uninit(
+        Extent3d {
+            width: image.width,
+            height: image.height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        image.format,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    texture.data = Some(image.data);
+    texture.texture_descriptor.mip_level_count = image.mips;
+    let mut sampler = sampler(wrap);
+    if image.mips > 1 {
+        sampler.min_filter = ImageFilterMode::Linear;
+        sampler.mipmap_filter = ImageFilterMode::Linear;
+    }
+    texture.sampler = ImageSampler::Descriptor(sampler);
     texture
 }

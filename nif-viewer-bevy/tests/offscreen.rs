@@ -5,6 +5,7 @@
 use nif_scene::materials::Blend;
 use nif_scene::nif_model::BuiltMesh;
 use nif_scene::nif_scene::{NifImage, NifMaterial};
+use nif_scene::textures::decompress;
 use nif_scene::{BethesdaMaterial, NifModel};
 use nif_viewer_bevy::bevy::asset::RenderAssetUsages;
 use nif_viewer_bevy::bevy::camera::primitives::Aabb;
@@ -271,4 +272,146 @@ fn opacity_can_depend_on_the_viewing_angle() {
     assert_near(shown, [255; 4]);
     let hidden = layers(&mut viewer, &[(white, 0.0, facing(0.0, 1.0))]);
     assert_near(hidden, [0, 0, 0, 255]);
+}
+
+/// Coplanar surfaces show the last one in the file, whatever was displayed
+/// before. Bevy orders them by asset ids that it reuses.
+#[test]
+fn surfaces_in_the_same_place_draw_in_file_order() {
+    let Some(mut viewer) = viewer() else {
+        return;
+    };
+    let v = &mut viewer;
+    let cutout = BethesdaMaterial {
+        alpha_threshold: 0.5,
+        ..Default::default()
+    };
+    let glass = blended(BlendFactor::One, BlendFactor::Zero, true);
+    let colours = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    ];
+    for material in [BethesdaMaterial::default(), cutout, glass] {
+        for count in [2, 4, 3, 4, 2, 3] {
+            let same_place: Vec<_> = colours[..count]
+                .iter()
+                .map(|&colour| (colour, 0.0, material.clone()))
+                .collect();
+            assert_near(layers(v, &same_place), colours[count - 1]);
+        }
+    }
+}
+
+/// A red quad with a green one behind it, away from the origin.
+fn two_sided() -> NifModel {
+    let mut model = quad([255, 0, 0, 255], 1);
+    let mut back = quad([0, 255, 0, 255], 1);
+    let mut mesh = back.meshes.remove(0);
+    mesh.mesh.translate_by(Vec3::NEG_Z);
+    mesh.material = 1;
+    model.meshes.push(mesh);
+    model.images.append(&mut back.images);
+    let mut material = back.materials.remove(0);
+    material.diffuse = Some(1);
+    model.materials.push(material);
+    for material in &mut model.materials {
+        material.base.unlit = 1.0;
+    }
+    for mesh in &mut model.meshes {
+        mesh.mesh.translate_by(Vec3::new(5.0, 3.0, 0.5));
+    }
+    let center = Vec3::new(5.0, 3.0, 0.0);
+    let half = Vec3::new(1.0, 1.0, 0.5);
+    model.bounds = Aabb::from_min_max(center - half, center + half);
+    model
+}
+
+#[test]
+fn a_model_turns_without_being_loaded_again() {
+    let Some(mut viewer) = viewer() else {
+        return;
+    };
+    let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+    let ticket = viewer.handle().replace_scene(two_sided(), true);
+    wait_drawn(&mut viewer, ticket);
+    assert_near(viewer.capture().unwrap().pixel(16, 16), red);
+    for (degrees, expected) in [(180.0f32, green), (0.0, red), (180.0, green)] {
+        let rotation = Quat::from_rotation_y(degrees.to_radians());
+        viewer.handle().set_model_rotation(rotation);
+        assert_near(viewer.capture().unwrap().pixel(16, 16), expected);
+    }
+
+    // The turn belongs to the model it was set for.
+    viewer
+        .handle()
+        .set_model_rotation(Quat::from_rotation_y(std::f32::consts::PI));
+    let ticket = viewer.handle().replace_scene(two_sided(), true);
+    wait_drawn(&mut viewer, ticket);
+    assert_near(viewer.capture().unwrap().pixel(16, 16), red);
+    let ticket = viewer.handle().replace_scene(two_sided(), true);
+    viewer
+        .handle()
+        .set_model_rotation(Quat::from_rotation_y(std::f32::consts::PI));
+    wait_drawn(&mut viewer, ticket);
+    assert_near(viewer.capture().unwrap().pixel(16, 16), green);
+}
+
+/// 4x4 texture of one block.
+fn block(format: TextureFormat, data: &[u8]) -> NifImage {
+    let size = Extent3d {
+        width: 4,
+        height: 4,
+        depth_or_array_layers: 1,
+    };
+    let mut image = Image::new_uninit(
+        size,
+        TextureDimension::D2,
+        format,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.data = Some(data.to_vec());
+    NifImage {
+        path: "textures/block.dds".into(),
+        image,
+    }
+}
+
+/// Compressed textures must look the same as decoded ones, including normal
+/// maps without a blue channel.
+#[test]
+fn compressed_textures_look_like_decoded_ones() {
+    let Some(mut viewer) = viewer() else {
+        return;
+    };
+    let orange = [0x00, 0xfc, 0x00, 0xfc, 0, 0, 0, 0];
+    // Each half is a channel: two endpoints, then indices that all pick the first.
+    let normal = |x: u8, y: u8| [x, x, 0, 0, 0, 0, 0, 0, y, y, 0, 0, 0, 0, 0, 0];
+    let mut render = |x: u8, y: u8, decode: bool| {
+        let mut model = quad([255; 4], 1);
+        model.images = vec![
+            block(TextureFormat::Bc1RgbaUnormSrgb, &orange),
+            block(TextureFormat::Bc5RgUnorm, &normal(x, y)),
+        ];
+        model.materials[0].normal = Some(1);
+        if decode {
+            for image in &mut model.images {
+                decompress(&mut image.image).unwrap();
+            }
+        }
+        let ticket = viewer.handle().replace_scene(model, true);
+        wait_drawn(&mut viewer, ticket);
+        viewer.capture().unwrap().pixel(16, 16)
+    };
+    let flat = render(128, 128, false);
+    let [r, g, b, _] = flat;
+    assert!(r > g && g > b + 30, "{flat:?}");
+    let tilted = render(220, 128, false);
+    assert!(
+        tilted[1] + 10 < flat[1],
+        "{tilted:?} is as bright as {flat:?}"
+    );
+    assert_near(render(128, 128, true), flat);
+    assert_near(render(220, 128, true), tilted);
 }

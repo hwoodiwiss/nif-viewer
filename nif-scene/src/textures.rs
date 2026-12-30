@@ -1,6 +1,8 @@
-//! Game texture decoding: DDS (BC1-5, BC7, uncompressed) to RGBA8 and ORM
-//! packing. The output is plain RGBA8, so nothing downstream sees container
-//! formats.
+//! Game textures: DDS files as the compressed blocks GPUs sample, or decoded to
+//! RGBA8 (BC1-5, BC7, uncompressed), and ORM packing.
+
+use bevy::image::Image;
+use bevy::render::render_resource::TextureFormat;
 
 /// Tightly packed RGBA8 pixels.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub enum ImageError {
 }
 
 /// Which BC codec / uncompressed layout a DDS file uses.
+#[derive(Clone, Copy)]
 enum DdsCodec {
     Bc1,
     Bc2,
@@ -50,7 +53,7 @@ pub fn decode_dds_rgba8(
     bytes: &[u8],
     reconstruct_normal_z: bool,
 ) -> Result<Rgba8Image, ImageError> {
-    use ddsfile::{D3DFormat, Dds, DxgiFormat};
+    use ddsfile::Dds;
 
     let dds = Dds::read(bytes).map_err(|e| ImageError::Parse(e.to_string()))?;
     let width = dds.get_width();
@@ -59,7 +62,22 @@ pub fn decode_dds_rgba8(
         return Err(ImageError::ZeroSize);
     }
 
-    let codec = if let Some(fmt) = dds.get_dxgi_format() {
+    let codec = dds_codec(&dds)?;
+    let data = dds
+        .get_data(0)
+        .map_err(|e| ImageError::Parse(e.to_string()))?;
+
+    Ok(Rgba8Image {
+        pixels: decode_pixels(codec, data, width, height, reconstruct_normal_z)?,
+        width,
+        height,
+    })
+}
+
+fn dds_codec(dds: &ddsfile::Dds) -> Result<DdsCodec, ImageError> {
+    use ddsfile::{D3DFormat, DxgiFormat};
+
+    Ok(if let Some(fmt) = dds.get_dxgi_format() {
         match fmt {
             DxgiFormat::BC1_UNorm | DxgiFormat::BC1_UNorm_sRGB | DxgiFormat::BC1_Typeless => {
                 DdsCodec::Bc1
@@ -107,12 +125,17 @@ pub fn decode_dds_rgba8(
         return Err(ImageError::Unsupported(
             "no recognizable pixel format".into(),
         ));
-    };
+    })
+}
 
-    let data = dds
-        .get_data(0)
-        .map_err(|e| ImageError::Parse(e.to_string()))?;
-
+/// Decode one image of `width` by `height` pixels to RGBA8.
+fn decode_pixels(
+    codec: DdsCodec,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    reconstruct_normal_z: bool,
+) -> Result<Vec<u8>, ImageError> {
     let (w, h) = (width as usize, height as usize);
     let mut out = vec![0u8; w * h * 4];
 
@@ -220,15 +243,121 @@ pub fn decode_dds_rgba8(
             })?;
         }
     }
+    Ok(out)
+}
 
-    Ok(Rgba8Image {
-        pixels: out,
+/// Block-compressed image data that a GPU can sample as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockImage {
+    pub format: TextureFormat,
+    pub width: u32,
+    pub height: u32,
+    /// Mip levels in `data`, largest first.
+    pub mips: u32,
+    pub data: Vec<u8>,
+}
+
+/// Bytes of a mip level with 4x4 blocks of `block_size` bytes.
+fn level_size(width: u32, height: u32, level: u32, block_size: usize) -> usize {
+    let blocks = |size: u32| (size >> level).max(1).div_ceil(4) as usize;
+    blocks(width) * blocks(height) * block_size
+}
+
+/// Take the blocks of a DDS file and its mip levels without decoding them.
+///
+/// `None` when they need [`decode_dds_rgba8`]: other formats, signed or
+/// one-channel data, sizes WebGPU does not accept, and damaged files. BC5 has
+/// no blue channel, so a normal map in it reads as zero there.
+pub fn dds_blocks(bytes: &[u8], srgb: bool) -> Option<BlockImage> {
+    let dds = ddsfile::Dds::read(bytes).ok()?;
+    let (width, height) = (dds.get_width(), dds.get_height());
+    if width == 0 || height == 0 || width % 4 != 0 || height % 4 != 0 {
+        return None;
+    }
+    let (linear_format, srgb_format, block_size) = match dds_codec(&dds).ok()? {
+        DdsCodec::Bc1 => (
+            TextureFormat::Bc1RgbaUnorm,
+            TextureFormat::Bc1RgbaUnormSrgb,
+            8,
+        ),
+        DdsCodec::Bc2 => (
+            TextureFormat::Bc2RgbaUnorm,
+            TextureFormat::Bc2RgbaUnormSrgb,
+            16,
+        ),
+        DdsCodec::Bc3 => (
+            TextureFormat::Bc3RgbaUnorm,
+            TextureFormat::Bc3RgbaUnormSrgb,
+            16,
+        ),
+        // There is no sRGB version.
+        DdsCodec::Bc5 if !srgb => (TextureFormat::Bc5RgUnorm, TextureFormat::Bc5RgUnorm, 16),
+        DdsCodec::Bc7 => (
+            TextureFormat::Bc7RgbaUnorm,
+            TextureFormat::Bc7RgbaUnormSrgb,
+            16,
+        ),
+        _ => return None,
+    };
+    let data = dds.get_data(0).ok()?;
+    let most = width.max(height).ilog2() + 1;
+    // Only whole levels: a header can promise more than there is.
+    let (mut mips, mut size) = (0, 0);
+    for level in 0..dds.get_num_mipmap_levels().clamp(1, most) {
+        let end = size + level_size(width, height, level, block_size);
+        if end > data.len() {
+            break;
+        }
+        size = end;
+        mips += 1;
+    }
+    (mips > 0).then(|| BlockImage {
+        format: if srgb { srgb_format } else { linear_format },
         width,
         height,
+        mips,
+        data: data[..size].to_vec(),
     })
 }
 
-/// Iterate over 4x4 BC blocks of the top mip, calling `f(bx, by, block_bytes)`.
+/// Decode an image made from [`dds_blocks`] to RGBA8, for GPUs without
+/// [`WgpuFeatures::TEXTURE_COMPRESSION_BC`](bevy::render::settings::WgpuFeatures).
+/// Other images are left alone.
+pub fn decompress(image: &mut Image) -> Result<(), ImageError> {
+    let descriptor = &mut image.texture_descriptor;
+    let (codec, block_size) = match descriptor.format {
+        TextureFormat::Bc1RgbaUnorm | TextureFormat::Bc1RgbaUnormSrgb => (DdsCodec::Bc1, 8),
+        TextureFormat::Bc2RgbaUnorm | TextureFormat::Bc2RgbaUnormSrgb => (DdsCodec::Bc2, 16),
+        TextureFormat::Bc3RgbaUnorm | TextureFormat::Bc3RgbaUnormSrgb => (DdsCodec::Bc3, 16),
+        TextureFormat::Bc5RgUnorm => (DdsCodec::Bc5, 16),
+        TextureFormat::Bc7RgbaUnorm | TextureFormat::Bc7RgbaUnormSrgb => (DdsCodec::Bc7, 16),
+        _ => return Ok(()),
+    };
+    let blocks = image.data.as_deref().unwrap_or_default();
+    let (width, height) = (descriptor.size.width, descriptor.size.height);
+    let (mut pixels, mut start) = (Vec::new(), 0);
+    for level in 0..descriptor.mip_level_count {
+        let size = |size: u32| (size >> level).max(1);
+        let rest = blocks.get(start..).unwrap_or_default();
+        pixels.extend(decode_pixels(
+            codec,
+            rest,
+            size(width),
+            size(height),
+            false,
+        )?);
+        start += level_size(width, height, level, block_size);
+    }
+    descriptor.format = if descriptor.format.is_srgb() {
+        TextureFormat::Rgba8UnormSrgb
+    } else {
+        TextureFormat::Rgba8Unorm
+    };
+    image.data = Some(pixels);
+    Ok(())
+}
+
+/// Iterate over 4x4 BC blocks of an image, calling `f(bx, by, block_bytes)`.
 fn for_each_block(
     data: &[u8],
     w: usize,
@@ -381,5 +510,88 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode_dds_rgba8(b"nope", false).is_err());
+        assert_eq!(dds_blocks(b"nope", false), None);
+    }
+
+    /// A DDS file with a legacy header, holding `data` as it is.
+    fn dds(fourcc: &[u8; 4], width: u32, height: u32, mips: u32, data: &[u8]) -> Vec<u8> {
+        let mut header = [0u32; 31];
+        header[0] = 124;
+        header[1] = 0x1 | 0x2 | 0x4 | 0x1000 | 0x20000;
+        header[2] = height;
+        header[3] = width;
+        header[6] = mips;
+        header[18] = 32;
+        header[19] = 0x4;
+        header[20] = u32::from_le_bytes(*fourcc);
+        header[26] = 0x1000;
+        let header = header.iter().flat_map(|word| word.to_le_bytes());
+        b"DDS "
+            .iter()
+            .copied()
+            .chain(header)
+            .chain(data.iter().copied())
+            .collect()
+    }
+
+    /// BC1 block of one RGB565 colour.
+    fn bc1(colour: u16) -> [u8; 8] {
+        let [low, high] = colour.to_le_bytes();
+        [low, high, low, high, 0, 0, 0, 0]
+    }
+
+    const RED: u16 = 0xf800;
+    const GREEN: u16 = 0x07e0;
+    const BLUE: u16 = 0x001f;
+
+    #[test]
+    fn keeps_blocks_and_mips_of_a_compressed_texture() {
+        // 8x4, 4x2, 2x1 and 1x1: two blocks, then one for each level.
+        let data = [bc1(RED), bc1(RED), bc1(GREEN), bc1(BLUE), bc1(RED)].concat();
+        let file = dds(b"DXT1", 8, 4, 4, &data);
+        let image = dds_blocks(&file, true).unwrap();
+        assert_eq!(image.format, TextureFormat::Bc1RgbaUnormSrgb);
+        assert_eq!((image.width, image.height, image.mips), (8, 4, 4));
+        assert_eq!(image.data, data);
+        let linear = dds_blocks(&file, false).unwrap();
+        assert_eq!(linear.format, TextureFormat::Bc1RgbaUnorm);
+    }
+
+    #[test]
+    fn leaves_what_a_gpu_cannot_sample_to_the_decoder() {
+        let block = [0; 16];
+        assert!(dds_blocks(&dds(b"ATI2", 4, 4, 1, &block), false).is_some());
+        for (fourcc, width, srgb) in [
+            (b"ATI2", 4, true),  // no sRGB version
+            (b"ATI1", 4, false), // one channel
+            (b"DXT5", 3, false), // WebGPU needs whole blocks
+        ] {
+            let file = dds(fourcc, width, 4, 1, &block);
+            assert_eq!(dds_blocks(&file, srgb), None, "{fourcc:?}");
+            decode_dds_rgba8(&file, false).unwrap();
+        }
+        let signed = dds(b"BC5S", 4, 4, 1, &block);
+        assert_eq!(dds_blocks(&signed, false), None);
+    }
+
+    #[test]
+    fn decompresses_every_mip_for_gpus_that_cannot_sample_blocks() {
+        let data = [bc1(RED), bc1(GREEN), bc1(BLUE)].concat();
+        let blocks = dds_blocks(&dds(b"DXT1", 4, 4, 3, &data), true).unwrap();
+        let mut image = crate::materials::block_texture(blocks, [true; 2]);
+        decompress(&mut image).unwrap();
+        assert_eq!(
+            image.texture_descriptor.format,
+            TextureFormat::Rgba8UnormSrgb
+        );
+        let expected = [
+            [255, 0, 0, 255].repeat(16),
+            [0, 255, 0, 255].repeat(4),
+            vec![0, 0, 255, 255],
+        ];
+        assert_eq!(image.data, Some(expected.concat()));
+        let before = image.clone();
+        decompress(&mut image).unwrap();
+        assert_eq!(image.data, before.data);
     }
 }
